@@ -1,0 +1,3 @@
+# Enforce Unix LF line endings across all OS checkouts so direct SCP/USB copies
+# to the Linux-based Creator 5 (oc-plugin install /usr/data/...) never have CRLF.
+* text=auto eol=lf

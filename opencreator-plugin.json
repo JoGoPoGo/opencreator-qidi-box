@@ -1,0 +1,16 @@
+{
+  "id": "qidi-box",
+  "name": "Qidi Box (AFC Direct Mode)",
+  "version": "0.1.0",
+  "author": "Community",
+  "description": "Direct-mode AFC integration, dryer control, and optional AHT20_F driver for the Qidi Box v1 on Creator 5.",
+  "klippy_extras": [
+    "klippy/afc_qidi_box.py",
+    "klippy/qidi_aht20.py"
+  ],
+  "klipper_config": "config/qidi_box.cfg",
+  "restart": ["klipper"],
+  "requires": {
+    "modes": ["soc", "sbc"]
+  }
+}
