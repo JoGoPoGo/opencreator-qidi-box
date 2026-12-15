@@ -114,6 +114,15 @@ class afcQidiBox(afcUnit):
         super().__init__(config)
 
         self.type = "QidiBox"
+
+        # UI alias: AFC.get_status()['units'] reports "<type> <name>" and the
+        # Fluidd/Mainsail AFC panel resolves the unit object as "AFC_<type> <name>".
+        # Our section is lowercase ([afc_qidi_box ...], oc_plugin MODULE_RE), so
+        # without this alias the panel shows the unit header but no lanes.
+        alias = f"AFC_{self.type} {self.name}"
+        if self.printer.lookup_object(alias, None) is None:
+            self.printer.add_object(alias, self)
+
         self.stepperless_drive = False
         self.logo = "<span class=success--text>QidiBox Ready\n</span>"
         self.logo_error = "<span class=error--text>QidiBox Not Ready\n</span>"

@@ -1241,6 +1241,25 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
             self.assertEqual(pin.max_duration, 0.0)
             self.assertEqual(pin.start_value, (0.0, 0.0))
 
+    def test_b2_ui_alias_object_registered_and_reports_lanes(self) -> None:
+        unit, printer, _ = _make_unit()
+        alias = "AFC_QidiBox QidiBox_1"
+        self.assertIs(printer.objects[alias], unit)
+        self.assertIs(printer.lookup_object(alias), unit)
+
+        # Lanes register into unit.lanes via AFC_unit_<name>:connect in Kalico
+        for idx in range(1, 5):
+            lane = FakeLane(name=f"lane{idx}", unit="QidiBox_1", index=idx)
+            unit.lanes[lane.name] = lane
+        printer.send_event("klippy:connect")
+        self.assertIs(printer.afc.units["QidiBox_1"], unit)
+
+        # Same name the UI derives from AFC.get_status()['units']
+        ui_key = "AFC_" + f"{unit.type} {unit.name}"
+        status = printer.objects[ui_key].get_status()
+        self.assertEqual(status["lanes"], ["lane1", "lane2", "lane3", "lane4"])
+        self.assertEqual(status["type"], "QidiBox")
+
     def test_c_mcu_identify_binds_endstops_idempotently(self) -> None:
         unit, printer, _ = _make_unit()
 
