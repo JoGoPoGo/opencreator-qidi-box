@@ -540,6 +540,10 @@ class FakeGCode:
         self.gcode_help: Dict[str, str] = {}
         self.mux_commands: Dict[str, Tuple[str, Dict[str, Any]]] = {}
         self.responses: List[str] = []
+        self.scripts_run: List[str] = []
+
+    def run_script_from_command(self, script: str) -> None:
+        self.scripts_run.append(script)
 
     def get_mutex(self) -> FakeGCodeMutex:
         return self.mutex
@@ -1361,6 +1365,25 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertEqual(lane.enable_calls, [False])
         self.assertEqual(lane.status, FakeAFCLaneState.TOOL_LOADED)
         self.assertEqual(printer.afc.save_vars_calls, 1)
+
+    def test_d1b_unit_load_lane_moves_to_purge_bucket_when_idle(self) -> None:
+        unit, printer, _ = _make_unit(in_print=False)
+        printer.gcode.ready_gcode_handlers["C5_MOVE_TO_PURGE_BUCKET"] = lambda *_: None
+        extruder = FakeExtruder(tool_stn=70.0, tool_load_speed=6.0)
+        lane = FakeLane(name="lane1", unit="QidiBox_1", index=1, extruder_obj=extruder)
+        lane.prep_state = True
+        lane.raw_load_state = True
+
+        ok = unit.unit_load_lane(lane, extruder, load_to_gears=False, gcmd="test")
+        self.assertTrue(ok)
+        self.assertEqual(printer.gcode.scripts_run, ["C5_MOVE_TO_PURGE_BUCKET"])
+
+        # During a print, do not move to purge bucket before tool_stn
+        printer.gcode.scripts_run.clear()
+        printer.afc.function._in_print = True
+        ok = unit.unit_load_lane(lane, extruder, load_to_gears=False, gcmd="test")
+        self.assertTrue(ok)
+        self.assertEqual(printer.gcode.scripts_run, [])
 
     def test_d2_unit_load_lane_fails_cleanly_when_mcu_offline(self) -> None:
         unit, printer, _ = _make_unit(disconnected=True, in_print=True)

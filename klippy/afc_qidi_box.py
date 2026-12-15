@@ -1090,6 +1090,13 @@ class afcQidiBox(afcUnit):
 
             tool_stn = cur_extruder.tool_stn or 0.0
             if not load_to_gears and tool_stn > 0.0:
+                if (
+                    not self.afc.function.in_print()
+                    and "C5_MOVE_TO_PURGE_BUCKET"
+                    in getattr(self.gcode, "ready_gcode_handlers", {})
+                    and hasattr(self.gcode, "run_script_from_command")
+                ):
+                    self.gcode.run_script_from_command("C5_MOVE_TO_PURGE_BUCKET")
                 cur_lane.activate_toolhead_extruder()
                 self.afc.move_e_pos(
                     tool_stn,
