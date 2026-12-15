@@ -122,6 +122,39 @@ Lasse die langen PTFE-Schläuche zum Druckkopf noch oben an den Creator-5-Eingä
      - Das Filament fährt erst bis zum C5-Filamentschalter, danach `530 mm` schnell durch das PTFE-Rohr und die letzten `150 mm` synchron mit dem Extruder in die Zahnräder.
      - Greift der Extruder zu früh (Rattern) → `sensor_to_gears` in `10–20 mm`-Schritten verkleinern. Greift der Extruder noch nicht → `sensor_to_gears` leicht erhöhen.
 
+### Schritt 4b: PTFE-Länge Box → Drucker (`dist_hub`) einstellen
+
+`dist_hub` ist die **Länge des PTFE-Schlauchs (in mm) zwischen dem Slot-Sensor der Box (`prep`) und dem Filamentsensor des Creator 5 (`load`)**, getrennt pro Lane. Damit fördert das Plugin beim Einlegen (`prep_load`), beim Laden (`load`) und beim Auswerfen (`eject`):
+
+1. **Schnell:** mit `long_moves_speed` (Vorgabe `80` mm/s) in Abschnitten von `fast_move_chunk` (`100` mm) über `dist_hub - prep_load_margin` mm. Zwischen den Abschnitten wird der Sensor geprüft.
+2. **Fein:** in `short_move_dis`-Schritten (AFC-Standard `10` mm) höchstens `load_search_dist` (`200` mm) weit, bis der `load`-Sensor auslöst.
+3. **Wird der Sensor nicht erreicht:** Es kommt eine Fehlermeldung in der Konsole und die Slot-LED wird rot (es läuft nicht mehr still ins Leere).
+
+Bei Erfolg meldet die Konsole z. B. `lane1: load sensor reached after 1130 mm (dist_hub=1150 mm)`. Diesen Messwert kannst du direkt als `dist_hub` übernehmen. Zum schnellen Ausprobieren ohne Neustart geht auch `SET_HUB_DIST LANE=lane1 LENGTH=1150` (gilt bis zum nächsten Neustart).
+
+> **Wichtig: `config/plugins/qidi-box.cfg` nicht direkt bearbeiten.** Diese Datei ist ein schreibgeschützter Symlink (eine Verknüpfung), den `oc-plugin` verwaltet und bei jedem Update ersetzt. Ob `SAVE_HUB_DIST` den Wert dauerhaft und richtig speichert, ist für dieses Plugin nicht geprüft; trage den Wert lieber selbst wie unten beschrieben ein.
+
+**Update-sichere, bearbeitbare Anpassung: `qidi_box_user.cfg`**
+
+Lege im selben Ordner wie `printer.cfg` (also eine Ebene über `plugins/`) die Datei `qidi_box_user.cfg` an. Das Plugin lädt sie automatisch als **letzten** Abschnitt (`[include ../qidi_box_user.cf[g]]`). Fehlt die Datei, ist das kein Fehler: Das `[g]` ist ein Glob-Muster (Platzhalter), und Kalicos `configfile.py` meldet fehlende Dateien nur dann als Fehler, wenn kein Platzhalter im Pfad steht. Beispiel:
+
+```ini
+# qidi_box_user.cfg  (neben printer.cfg, wird von oc-plugin-Updates nicht angefasst)
+[AFC_stepper lane1]
+dist_hub: 1150
+
+[AFC_stepper lane2]
+dist_hub: 1180
+
+[afc_qidi_box QidiBox_1]
+long_moves_speed: 80
+load_search_dist: 250
+```
+
+Nur die Werte eintragen, die du ändern willst. Alle anderen kommen weiter aus der Plugin-Config. Danach `FIRMWARE_RESTART` ausführen.
+
+*Alternative:* Dieselben Abschnitte kannst du auch direkt in `printer.cfg` eintragen: **nach** der Zeile `[include plugins/*.cfg]` und **oberhalb** des `#*# <---------------------- SAVE_CONFIG ---------------------->`-Blocks. Hinweis: Weil das Plugin `qidi_box_user.cfg` zuletzt lädt, haben die Werte dort Vorrang vor denselben Werten in `printer.cfg`.
+
 ---
 
 ### Schritt 5: Trockner-PID-Kalibrierung (`PROFILE=calibrated`) & Trockner-Befehle

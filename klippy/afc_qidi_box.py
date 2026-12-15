@@ -149,6 +149,18 @@ class afcQidiBox(afcUnit):
         self.eject_extra_dist: float = config.getfloat(
             "eject_extra_dist", 50.0, minval=0.0
         )
+        # Fast PTFE feed between Box prep sensor and C5 load sensor (lane.dist_hub):
+        # - fast phase: SpeedMode.LONG chunks over `dist_hub - prep_load_margin`
+        # - fine phase: SpeedMode.SHORT steps for at most `load_search_dist` mm
+        self.prep_load_margin: float = config.getfloat(
+            "prep_load_margin", 50.0, minval=0.0
+        )
+        self.load_search_dist: float = config.getfloat(
+            "load_search_dist", 200.0, above=0.0
+        )
+        self.fast_move_chunk: float = config.getfloat(
+            "fast_move_chunk", 100.0, above=0.0
+        )
 
         # Dryer and spool-rotation parameters (parsed now so Kalico ConfigWrapper
         # validates every option in [afc_qidi_box ...]; commands follow in WP3)
@@ -891,6 +903,101 @@ class afcQidiBox(afcUnit):
                 exc,
             )
 
+    # ------------------------------------------------------------------
+    # PTFE feed helpers (Box prep sensor <-> Creator 5 load sensor)
+    # ------------------------------------------------------------------
+
+    def _fast_chunk_len(self) -> float:
+        """Chunk length for fast moves; the load sensor is polled between chunks.
+
+        Capped at `sensor_to_gears_catch` so a possible overshoot past the C5
+        load sensor is always absorbed by the synced gear-catch stage of `load`.
+        """
+        chunk = self.fast_move_chunk
+        if self.sensor_to_gears_catch > 0.0:
+            chunk = min(chunk, self.sensor_to_gears_catch)
+        return max(chunk, 1.0)
+
+    def _feed_guard(self, lane: AFCLane) -> Optional[str]:
+        """Return an error string if feeding must stop (MCU offline / prep lost)."""
+        if not self._is_mcu_online():
+            return (
+                f"Qidi Box MCU '{self.mcu_name}' disconnected while feeding "
+                f"{lane.name} to the load sensor."
+            )
+        if not lane.prep_state:
+            return (
+                f"Prep sensor lost filament while feeding {lane.name} "
+                f"to the load sensor."
+            )
+        return None
+
+    def _feed_to_load_sensor(
+        self, lane: AFCLane, gcmd: AFCGcmd
+    ) -> Tuple[bool, float, str]:
+        """Feed filament from the Box towards the Creator 5 load sensor.
+
+        Phase 1 (fast): `SpeedMode.LONG` moves in chunks of `_fast_chunk_len()`
+        over `max(0, lane.dist_hub - prep_load_margin)` mm, stopping early as
+        soon as `lane.raw_load_state` triggers.
+        Phase 2 (fine): `SpeedMode.SHORT` steps of `lane.short_move_dis` until
+        the load sensor triggers, for at most `load_search_dist` mm.
+
+        :return: (reached, total_mm_moved, error_message)
+        """
+        dist_hub = max(0.0, float(getattr(lane, "dist_hub", 0.0) or 0.0))
+        fast_total = max(0.0, dist_hub - self.prep_load_margin)
+        chunk = self._fast_chunk_len()
+        moved = 0.0
+
+        # Phase 1: fast, smooth feed through the PTFE tube
+        while moved < fast_total - 1e-6 and not lane.raw_load_state:
+            err = self._feed_guard(lane)
+            if err:
+                return False, moved, err
+            step = min(chunk, fast_total - moved)
+            lane.move_advanced(step, SpeedMode.LONG, gcmd=gcmd)
+            self.afc.toolhead.wait_moves()
+            moved += step
+
+        if lane.raw_load_state:
+            if moved < fast_total - 1e-6:
+                self.logger.info(
+                    f"{lane.name}: load sensor reached after {moved:.0f} mm, earlier than "
+                    f"expected (dist_hub={dist_hub:.0f} mm). dist_hub may be too long."
+                )
+            return True, moved, ""
+
+        # Phase 2: fine search with short moves
+        short = float(getattr(lane, "short_move_dis", 0.0) or 0.0)
+        if short <= 0.0:
+            short = 10.0
+        searched = 0.0
+        while searched < self.load_search_dist - 1e-6 and not lane.raw_load_state:
+            err = self._feed_guard(lane)
+            if err:
+                return False, moved + searched, err
+            step = min(short, self.load_search_dist - searched)
+            lane.move_advanced(step, SpeedMode.SHORT, gcmd=gcmd)
+            self.afc.toolhead.wait_moves()
+            searched += step
+        moved += searched
+
+        if lane.raw_load_state:
+            self.logger.info(
+                f"{lane.name}: load sensor reached after {moved:.0f} mm "
+                f"(dist_hub={dist_hub:.0f} mm)."
+            )
+            return True, moved, ""
+
+        return False, moved, (
+            f"Filament of {lane.name} did not reach the Creator 5 load sensor after "
+            f"{moved:.0f} mm (dist_hub={dist_hub:.0f} mm, prep_load_margin="
+            f"{self.prep_load_margin:.0f} mm, load_search_dist={self.load_search_dist:.0f} mm). "
+            f"Check the PTFE tube for jams and set dist_hub to the real PTFE length "
+            f"between Box and printer."
+        )
+
     def _fail_lane(
         self, cur_lane: AFCLane, message: str, gcmd: AFCGcmd
     ) -> bool:
@@ -920,7 +1027,9 @@ class afcQidiBox(afcUnit):
     ) -> bool:
         """Load a Qidi Box lane through the shared C5 sensor into the toolhead.
 
-        Stage 1: Short moves until `cur_lane.raw_load_state` triggers (C5 sensor).
+        Stage 1: Fast `SpeedMode.LONG` feed over `dist_hub - prep_load_margin`,
+        then short moves until `cur_lane.raw_load_state` triggers (C5 sensor).
+        See `_feed_to_load_sensor`.
         Stage 2a: Fast unsynced feed for `sensor_to_gears - catch`.
         Stage 2b: Synced box + toolhead extruder move over `catch` mm so gears grab.
         Stage 3: Advance `tool_stn` mm (unless `load_to_gears`), then release or
@@ -946,33 +1055,9 @@ class afcQidiBox(afcUnit):
         try:
             # Stage 1: Advance to Creator 5 filament sensor (raw_load_state)
             if not cur_lane.raw_load_state:
-                for _ in range(self.max_short_moves):
-                    if not self._is_mcu_online():
-                        return self._fail_lane(
-                            cur_lane,
-                            f"Qidi Box MCU '{self.mcu_name}' disconnected while loading {cur_lane.name}.",
-                            gcmd=gcmd,
-                        )
-                    if not cur_lane.prep_state:
-                        return self._fail_lane(
-                            cur_lane,
-                            f"Prep sensor lost filament while feeding {cur_lane.name} to load sensor.",
-                            gcmd=gcmd,
-                        )
-                    cur_lane.move_advanced(
-                        cur_lane.short_move_dis, SpeedMode.SHORT, gcmd=gcmd
-                    )
-                    self.afc.toolhead.wait_moves()
-                    if cur_lane.raw_load_state:
-                        break
-
-                if not cur_lane.raw_load_state:
-                    return self._fail_lane(
-                        cur_lane,
-                        f"Filament did not reach load sensor within {self.max_short_moves} "
-                        f"short moves while loading {cur_lane.name}.",
-                        gcmd=gcmd,
-                    )
+                reached, _moved, err = self._feed_to_load_sensor(cur_lane, gcmd)
+                if not reached:
+                    return self._fail_lane(cur_lane, err, gcmd=gcmd)
 
             cur_lane.loaded_to_hub = True
 
@@ -1221,21 +1306,25 @@ class afcQidiBox(afcUnit):
         return succeeded
 
     def prep_load(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
-        """Advance newly inserted filament until the Creator 5 load sensor triggers."""
+        """Advance newly inserted filament until the Creator 5 load sensor triggers.
+
+        Uses the fast `dist_hub` feed (`_feed_to_load_sensor`). If the load sensor
+        is not reached, an error is printed to the console (no print pause) and
+        the slot LED is set to fault.
+        """
         if not self._is_mcu_online():
             self.logger.warning(
                 f"Cannot prep_load {lane.name}: Qidi Box MCU '{self.mcu_name}' is offline."
             )
             return
-        if not lane.prep_state:
+        if not lane.prep_state or lane.raw_load_state:
             return
 
         try:
-            for _ in range(self.max_short_moves):
-                if lane.raw_load_state or not lane.prep_state or not self._is_mcu_online():
-                    break
-                lane.move_advanced(lane.short_move_dis, SpeedMode.SHORT, gcmd=gcmd)
-                self.afc.toolhead.wait_moves()
+            reached, _moved, err = self._feed_to_load_sensor(lane, gcmd)
+            if not reached:
+                self.afc.error.AFC_error(err, pause=False, gcmd=gcmd)
+                self.lane_fault(lane, gcmd=gcmd)
         finally:
             self._safe_disable_lane(lane)
 
@@ -1266,11 +1355,50 @@ class afcQidiBox(afcUnit):
             lane.unsync_to_extruder(update_current=False, gcmd=gcmd)
             self.lane_unloading(lane, gcmd=gcmd)
 
-            for _ in range(self.max_short_moves):
-                if not lane.prep_state or not self._is_mcu_online():
-                    break
-                lane.move_advanced(-lane.short_move_dis, SpeedMode.LONG, gcmd=gcmd)
+            # Fast retract through the PTFE tube (prep sensor polled per chunk),
+            # then short retracts until the prep sensor clears.
+            dist_hub = max(0.0, float(getattr(lane, "dist_hub", 0.0) or 0.0))
+            fast_total = max(0.0, dist_hub - self.prep_load_margin)
+            chunk = self._fast_chunk_len()
+            moved = 0.0
+            while (
+                moved < fast_total - 1e-6
+                and lane.prep_state
+                and self._is_mcu_online()
+            ):
+                step = min(chunk, fast_total - moved)
+                lane.move_advanced(-step, SpeedMode.LONG, gcmd=gcmd)
                 self.afc.toolhead.wait_moves()
+                moved += step
+
+            short = float(getattr(lane, "short_move_dis", 0.0) or 0.0)
+            if short <= 0.0:
+                short = 10.0
+            searched = 0.0
+            while (
+                searched < self.load_search_dist - 1e-6
+                and lane.prep_state
+                and self._is_mcu_online()
+            ):
+                step = min(short, self.load_search_dist - searched)
+                lane.move_advanced(-step, SpeedMode.SHORT, gcmd=gcmd)
+                self.afc.toolhead.wait_moves()
+                searched += step
+
+            if lane.prep_state:
+                reason = (
+                    f"Qidi Box MCU '{self.mcu_name}' went offline"
+                    if not self._is_mcu_online()
+                    else f"prep sensor still triggered after {moved + searched:.0f} mm"
+                )
+                self.afc.error.AFC_error(
+                    f"Eject of {lane.name} incomplete: {reason}. "
+                    f"Check filament path / dist_hub (={dist_hub:.0f} mm).",
+                    pause=False,
+                    gcmd=gcmd,
+                )
+                self.lane_fault(lane, gcmd=gcmd)
+                return
 
             if (
                 not lane.prep_state

@@ -122,6 +122,10 @@ class FakeAfcUnit:
         self.hub = config.get("hub", None)
         self.extruder = config.get("extruder", None)
         self.buffer_name = config.get("buffer", None)
+        # Real afcUnit reads these movement overrides from the unit section
+        self.long_moves_speed = config.getfloat("long_moves_speed", 100.0)
+        self.short_moves_speed = config.getfloat("short_moves_speed", 25.0)
+        self.short_move_dis = config.getfloat("short_move_dis", 10.0)
 
     def handle_connect(self) -> None:
         self.afc = self.printer.lookup_object("AFC")
@@ -954,6 +958,7 @@ class FakeLane:
 
         self.short_move_dis = 10.0
         self.long_moves_accel = 400.0
+        self.dist_hub = 680.0
 
         self.stepper = object()
         self.extruder_stepper = types.SimpleNamespace(stepper=self.stepper)
@@ -1226,6 +1231,10 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertFalse(unit.sync_during_print)
         self.assertTrue(unit.park_at_load_sensor)
         self.assertEqual(unit.eject_extra_dist, 50.0)
+        self.assertEqual(unit.long_moves_speed, 80.0)
+        self.assertEqual(unit.prep_load_margin, 50.0)
+        self.assertEqual(unit.load_search_dist, 200.0)
+        self.assertEqual(unit.fast_move_chunk, 100.0)
         self.assertEqual(unit.dryer_heater_name, "QidiBox_1_dryer")
         self.assertEqual(unit.dryer_max_temp, 65.0)
         self.assertEqual(unit.dryer_pid_profile, "calibrated")
@@ -1307,21 +1316,29 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         lane = FakeLane(name="lane1", unit="QidiBox_1", index=1, extruder_obj=extruder)
         lane.prep_state = True
         lane.raw_load_state = False
+        lane.dist_hub = 250.0  # fast phase: 250 - 50 margin = 200 mm
 
-        # Trigger load sensor on the 3rd short move in Stage 1
-        def trigger_on_third(dist: float, speed_mode: Any, call_num: int) -> None:
-            if call_num >= 3:
+        # Trigger load sensor on the 3rd short (fine) move of Stage 1
+        def trigger_on_third_short(dist: float, speed_mode: Any, call_num: int) -> None:
+            shorts = [c for c in lane.move_advanced_calls if c[1] == FakeSpeedMode.SHORT]
+            if len(shorts) >= 3:
                 lane.raw_load_state = True
 
-        lane.on_move_advanced = trigger_on_third
+        lane.on_move_advanced = trigger_on_third_short
 
         ok = unit.unit_load_lane(lane, extruder, load_to_gears=False, gcmd="test")
 
         self.assertTrue(ok)
-        # Stage 1: 3 short moves
-        self.assertEqual(len(lane.move_advanced_calls), 3)
-        self.assertTrue(
-            all(d == 10.0 and m == FakeSpeedMode.SHORT for d, m in lane.move_advanced_calls)
+        # Stage 1: 2 fast LONG chunks over dist_hub, then 3 short fine moves
+        self.assertEqual(
+            lane.move_advanced_calls,
+            [
+                (100.0, FakeSpeedMode.LONG),
+                (100.0, FakeSpeedMode.LONG),
+                (10.0, FakeSpeedMode.SHORT),
+                (10.0, FakeSpeedMode.SHORT),
+                (10.0, FakeSpeedMode.SHORT),
+            ],
         )
         self.assertTrue(lane.loaded_to_hub)
 
@@ -1361,20 +1378,106 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertTrue(printer.afc.error.lane_failures[0][2])  # pause=True during print
 
     def test_d3_unit_load_lane_fails_on_sensor_timeout(self) -> None:
-        unit, printer, _ = _make_unit(overrides={"max_short_moves": "4"})
+        unit, printer, _ = _make_unit(overrides={"load_search_dist": "40"})
         extruder = FakeExtruder()
         lane = FakeLane(name="lane1", extruder_obj=extruder)
         lane.prep_state = True
         lane.raw_load_state = False  # Never triggers
+        lane.dist_hub = 250.0
 
         ok = unit.unit_load_lane(lane, extruder, gcmd="test")
 
         self.assertFalse(ok)
-        self.assertEqual(len(lane.move_advanced_calls), 4)
+        # 2 fast chunks (200 mm) + 4 fine moves (40 mm search), then fail
+        self.assertEqual(
+            [m for _, m in lane.move_advanced_calls],
+            [FakeSpeedMode.LONG] * 2 + [FakeSpeedMode.SHORT] * 4,
+        )
         self.assertEqual(lane.move_calls, [])
         self.assertIn(False, lane.enable_calls)
         self.assertEqual(lane.current_led_state, "fault")
         self.assertEqual(len(printer.afc.error.lane_failures), 1)
+        self.assertIn("did not reach", printer.afc.error.lane_failures[0][1])
+        self.assertIn("240 mm", printer.afc.error.lane_failures[0][1])
+
+    def test_d4_prep_load_uses_dist_hub_fast_long_moves(self) -> None:
+        unit, printer, _ = _make_unit()
+        lane = FakeLane(name="lane1", index=1)
+        lane.prep_state = True
+        lane.raw_load_state = False
+        lane.dist_hub = 1150.0  # fast phase: 1100 mm in 100 mm LONG chunks
+
+        def trigger_after_fast(dist: float, speed_mode: Any, call_num: int) -> None:
+            if sum(d for d, _ in lane.move_advanced_calls) >= 1120.0:
+                lane.raw_load_state = True
+
+        lane.on_move_advanced = trigger_after_fast
+        unit.prep_load(lane, gcmd="test")
+
+        longs = [d for d, m in lane.move_advanced_calls if m == FakeSpeedMode.LONG]
+        shorts = [d for d, m in lane.move_advanced_calls if m == FakeSpeedMode.SHORT]
+        self.assertEqual(longs, [100.0] * 11)
+        self.assertEqual(shorts, [10.0, 10.0])
+        self.assertTrue(lane.raw_load_state)
+        # Motor released afterwards, no error reported
+        self.assertEqual(lane.enable_calls[-1], False)
+        self.assertEqual(printer.afc.error.afc_errors, [])
+        self.assertTrue(
+            any("reached after 1120 mm" in msg for _, msg in printer.afc.logger.messages)
+        )
+
+        # prep_post_load marks lane loaded
+        unit.prep_post_load(lane, gcmd="test")
+        self.assertTrue(lane.loaded_to_hub)
+        self.assertEqual(lane.current_led_state, "loaded")
+
+    def test_d5_prep_load_reports_error_when_load_sensor_not_reached(self) -> None:
+        unit, printer, _ = _make_unit(overrides={"load_search_dist": "30"})
+        lane = FakeLane(name="lane2", index=2)
+        lane.prep_state = True
+        lane.raw_load_state = False  # Never triggers
+        lane.dist_hub = 300.0
+
+        unit.prep_load(lane, gcmd="test")
+
+        self.assertEqual(
+            [m for _, m in lane.move_advanced_calls],
+            [FakeSpeedMode.LONG] * 3 + [FakeSpeedMode.SHORT] * 3,
+        )
+        self.assertEqual(len(printer.afc.error.afc_errors), 1)
+        msg, pause = printer.afc.error.afc_errors[0]
+        self.assertFalse(pause)  # never pauses a running print
+        self.assertIn("did not reach", msg)
+        self.assertIn("dist_hub=300", msg)
+        self.assertEqual(lane.current_led_state, "fault")
+        self.assertEqual(lane.enable_calls[-1], False)
+
+        # Already parked at load sensor -> no movement at all
+        parked = FakeLane(name="lane3", index=3)
+        parked.raw_load_state = True
+        unit.prep_load(parked, gcmd="test")
+        self.assertEqual(parked.move_advanced_calls, [])
+
+    def test_d6_fast_chunk_capped_and_stops_when_prep_lost(self) -> None:
+        unit, printer, _ = _make_unit(overrides={"sensor_to_gears_catch": "60"})
+        lane = FakeLane(name="lane1", index=1)
+        lane.dist_hub = 400.0
+
+        def lose_prep(dist: float, speed_mode: Any, call_num: int) -> None:
+            if call_num >= 2:
+                lane.prep_state = False
+
+        lane.on_move_advanced = lose_prep
+        unit.prep_load(lane, gcmd="test")
+
+        # Chunks capped to sensor_to_gears_catch (60 mm), feed stops on prep loss
+        self.assertEqual(
+            lane.move_advanced_calls,
+            [(60.0, FakeSpeedMode.LONG), (60.0, FakeSpeedMode.LONG)],
+        )
+        self.assertEqual(len(printer.afc.error.afc_errors), 1)
+        self.assertIn("Prep sensor lost filament", printer.afc.error.afc_errors[0][0])
+        self.assertEqual(lane.current_led_state, "fault")
 
     def test_e1_unit_unload_lane_success_with_sensor_parking(self) -> None:
         unit, printer, _ = _make_unit()
@@ -1506,13 +1609,40 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertEqual(
             lane.move_advanced_calls,
             [
-                (-10.0, FakeSpeedMode.LONG),
-                (-10.0, FakeSpeedMode.LONG),
+                (-100.0, FakeSpeedMode.LONG),
+                (-100.0, FakeSpeedMode.LONG),
                 (-50.0, FakeSpeedMode.SHORT),
             ],
         )
         self.assertFalse(lane.loaded_to_hub)
         self.assertEqual(lane.current_led_state, "not_ready")
+
+        # Eject longer than the old max_short_moves * short_move_dis (5 * 10 mm)
+        long_lane = FakeLane(name="lane2", index=2)
+        long_lane.dist_hub = 1250.0
+
+        def clear_prep_late(dist: float, speed_mode: Any, call_num: int) -> None:
+            if -sum(d for d, _ in long_lane.move_advanced_calls) >= 1220.0:
+                long_lane.prep_state = False
+
+        long_lane.on_move_advanced = clear_prep_late
+        unit.eject_lane(long_lane, gcmd="test")
+        longs = [d for d, m in long_lane.move_advanced_calls if m == FakeSpeedMode.LONG]
+        self.assertEqual(longs, [-100.0] * 12)
+        self.assertFalse(long_lane.prep_state)
+        self.assertEqual(long_lane.move_advanced_calls[-1], (-50.0, FakeSpeedMode.SHORT))
+        self.assertEqual(long_lane.current_led_state, "not_ready")
+
+        # Eject that never clears the prep sensor reports an error (no silent stop)
+        stuck_lane = FakeLane(name="lane1", index=1)
+        stuck_lane.dist_hub = 200.0
+        errors_before = len(printer.afc.error.afc_errors)
+        unit.eject_lane(stuck_lane, gcmd="test")
+        self.assertEqual(len(printer.afc.error.afc_errors), errors_before + 1)
+        self.assertIn("incomplete", printer.afc.error.afc_errors[-1][0])
+        self.assertFalse(printer.afc.error.afc_errors[-1][1])
+        self.assertEqual(stuck_lane.current_led_state, "fault")
+        self.assertEqual(stuck_lane.enable_calls[-1], False)
 
         # Offline system_Test does not raise and marks prep done
         printer.mcu.non_critical_disconnected = True
@@ -1523,6 +1653,38 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
             )
         )
         self.assertEqual(offline_lane.prep_done_calls, 1)
+
+    def test_h_optional_user_override_include_is_last_and_glob_safe(self) -> None:
+        """Mirror Kalico configfile._parse_config/_resolve_include for the user include."""
+        import glob
+        import os
+        import tempfile
+
+        headers = []
+        for line in QIDI_BOX_CFG.read_text(encoding="utf-8").splitlines():
+            pos = line.find("#")
+            if pos >= 0:
+                line = line[:pos]
+            mo = configparser.RawConfigParser.SECTCRE.match(line)
+            if mo:
+                headers.append(mo.group("header"))
+        self.assertEqual(headers[-1], "include ../qidi_box_user.cf[g]")
+        spec = headers[-1][8:].strip()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins_dir = os.path.join(tmp, "plugins")
+            os.makedirs(plugins_dir)
+            include_glob = os.path.join(plugins_dir, spec)
+            # Missing user file: empty match is allowed because spec has glob magic
+            self.assertTrue(glob.has_magic(include_glob))
+            self.assertEqual(glob.glob(include_glob), [])
+            # Present user file next to printer.cfg is picked up (and only that name)
+            user_cfg = os.path.join(tmp, "qidi_box_user.cfg")
+            Path(user_cfg).write_text("[AFC_stepper lane1]\ndist_hub: 1150\n", encoding="utf-8")
+            Path(os.path.join(tmp, "qidi_box_user_old.cfg")).write_text("", encoding="utf-8")
+            found = glob.glob(include_glob)
+            self.assertEqual(len(found), 1)
+            self.assertTrue(os.path.samefile(found[0], user_cfg))
 
 
 def _setup_dryer_environment(
