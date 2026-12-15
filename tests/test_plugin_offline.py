@@ -1,20 +1,30 @@
-"""Offline unit tests for the OpenCreator `qidi-box` plugin (WP2 + WP3).
+"""Offline unit & end-to-end tests for the OpenCreator `qidi-box` plugin (WP2–WP4).
 
-Runs completely without a live printer or Klipper C-extensions by providing
-lightweight mocks mirroring Kalico's `afcUnit`, `AFCLane`, `MCU`, `GCodeDispatch`,
-`PrinterHeaters` (`ProfileManager`), `bus.MCU_I2C_from_config`, and `ConfigWrapper`.
+Runs completely without a live printer or Klipper C-extensions:
+- WP2 & WP3: Deterministic unit tests with lightweight mocks mirroring Kalico's
+  `afcUnit`, `AFCLane`, `MCU`, `GCodeDispatch`, `PrinterHeaters` (`ProfileManager`),
+  `bus.MCU_I2C_from_config`, and `ConfigWrapper`.
+- WP4: End-to-end offline integration tests against the real `target/kalico` and
+  `target/opencreator-fs` workspace repositories (real `AFC_unit`/`AFC_lane`/`bus`
+  imports, `oc_plugin.py` manifest/requires/include/sync & collision checks, and
+  full `RawConfigParser` merge verification of all ADR-003 invariants).
 """
 
 from __future__ import annotations
 
 import configparser
+import contextlib
 import importlib.util
+import os
+import shutil
 import sys
+import tempfile
 import types
 import unittest
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+from unittest import mock
 
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[1]
@@ -1922,6 +1932,551 @@ class TestQidiBoxPluginWP3(unittest.TestCase):
         self.assertEqual(sensor.get_status(), st_good)
         self.assertEqual(len(cb_readings), 1)
         self.assertEqual(printer.shutdown_messages, [])
+
+
+KALICO_ROOT = WORKSPACE_ROOT / "target" / "kalico"
+KALICO_KLIPPY_DIR = KALICO_ROOT / "klippy"
+KALICO_EXTRAS_DIR = KALICO_KLIPPY_DIR / "extras"
+OC_CONFIG_DIR = (
+    WORKSPACE_ROOT / "target" / "opencreator-fs" / "fs" / "usr" / "data" / "config"
+)
+PRINTER_CFG = OC_CONFIG_DIR / "printer.cfg"
+PRINTER_CREATOR5_CFG = OC_CONFIG_DIR / "printer.creator5.cfg"
+PRINTER_AFC_STANDALONE_CFG = OC_CONFIG_DIR / "printer.afc-standalone.cfg"
+OC_CATALOG_JSON = OC_PLUGIN_PY.parent / "catalog.json"
+
+_KALICO_MODULE_PREFIXES = (
+    "klippy",
+    "extras",
+    "configfile",
+    "gcode",
+    "mcu",
+    "pins",
+    "reactor",
+    "toolhead",
+    "webhooks",
+    "msgproto",
+    "queuelogger",
+    "chelper",
+    "stepper",
+    "kinematics",
+)
+
+# Host-external C/pip or Linux-only stdlib modules imported by Kalico's top-level
+# `klippy/__init__.py` -> `printer.py` chain when running offline on Windows Python.
+_EXTERNAL_HOST_DEPS = (
+    "jinja2",
+    "cffi",
+    "greenlet",
+    "serial",
+    "numpy",
+    "fcntl",
+    "pty",
+    "termios",
+    "grp",
+    "pwd",
+)
+
+
+@contextlib.contextmanager
+def _isolated_import_state() -> Iterator[None]:
+    """Snapshot and restore `sys.path` and `sys.modules` around real Kalico imports."""
+    orig_path = list(sys.path)
+    orig_modules = dict(sys.modules)
+    orig_dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        for mod_name in list(sys.modules.keys()):
+            if any(
+                mod_name == prefix or mod_name.startswith(prefix + ".")
+                for prefix in _KALICO_MODULE_PREFIXES
+            ):
+                sys.modules.pop(mod_name, None)
+        yield
+    finally:
+        sys.dont_write_bytecode = orig_dont_write_bytecode
+        sys.path[:] = orig_path
+        for mod_name in list(sys.modules.keys()):
+            if mod_name not in orig_modules:
+                sys.modules.pop(mod_name, None)
+        sys.modules.update(orig_modules)
+
+
+def _ensure_external_host_stubs() -> None:
+    """Stub only missing non-Windows POSIX / external pip libs (never `target/kalico` code)."""
+    for ext in _EXTERNAL_HOST_DEPS:
+        try:
+            __import__(ext)
+        except ImportError:
+            stub = types.ModuleType(ext)
+            if ext == "cffi":
+                stub.FFI = object  # type: ignore[attr-defined]
+            elif ext == "greenlet":
+                stub.greenlet = object  # type: ignore[attr-defined]
+            sys.modules[ext] = stub
+
+
+def _os_supports_unprivileged_symlinks(probe_dir: Path) -> bool:
+    """Return False on Windows when `os.symlink` raises WinError 1314 (Developer Mode off)."""
+    target = probe_dir / "_symlink_probe_target.txt"
+    link = probe_dir / "_symlink_probe_link.txt"
+    target.write_text("probe\n", encoding="utf-8")
+    try:
+        os.symlink(str(target), str(link))
+        return True
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            return False
+        raise
+    finally:
+        if os.path.lexists(link):
+            os.unlink(link)
+        if target.exists():
+            target.unlink()
+
+
+class TestQidiBoxPluginWP4EndToEnd(unittest.TestCase):
+    """End-to-end offline verification against real `target/kalico` and `target/opencreator-fs`."""
+
+    def test_a_real_kalico_imports_and_dual_path_fallbacks(self) -> None:
+        self.assertTrue(KALICO_KLIPPY_DIR.is_dir(), f"Missing {KALICO_KLIPPY_DIR}")
+
+        # 1. Exact `target/kalico/klippy/klippy.py` runtime sys.path layout:
+        #    `target/kalico` (inserted at index 0 by klippy.py:7) + `target/kalico/klippy`.
+        with _isolated_import_state():
+            _ensure_external_host_stubs()
+            sys.path[:0] = [str(KALICO_ROOT), str(KALICO_KLIPPY_DIR)]
+
+            from extras.AFC_lane import (  # type: ignore[import-not-found]
+                AFCHomingPoints,
+                AFCLane,
+                AFCLaneState,
+                SpeedMode,
+            )
+            from extras.AFC_unit import afcUnit  # type: ignore[import-not-found]
+            from klippy.configfile import (  # type: ignore[import-not-found]
+                error as real_config_error,
+            )
+            from klippy.extras import bus  # type: ignore[import-not-found]
+
+            # Verify modules physically loaded from target/kalico/klippy/
+            afc_unit_file = Path(sys.modules["extras.AFC_unit"].__file__).resolve()
+            afc_lane_file = Path(sys.modules["extras.AFC_lane"].__file__).resolve()
+            bus_file = Path(bus.__file__).resolve()
+            self.assertEqual(afc_unit_file, (KALICO_EXTRAS_DIR / "AFC_unit.py").resolve())
+            self.assertEqual(afc_lane_file, (KALICO_EXTRAS_DIR / "AFC_lane.py").resolve())
+            self.assertEqual(bus_file, (KALICO_EXTRAS_DIR / "bus.py").resolve())
+
+            real_afc_mod = _load_module_from_path(
+                "e2e_real_afc_qidi_box", AFC_QIDI_BOX_PY
+            )
+            real_aht_mod = _load_module_from_path(
+                "e2e_real_qidi_aht20", QIDI_AHT20_PY
+            )
+
+            self.assertTrue(issubclass(real_afc_mod.afcQidiBox, afcUnit))
+            self.assertIs(real_afc_mod.config_error, real_config_error)
+            self.assertIs(real_afc_mod.AFCLaneState, AFCLaneState)
+            self.assertIs(real_afc_mod.SpeedMode, SpeedMode)
+            self.assertIs(real_afc_mod.AFCHomingPoints, AFCHomingPoints)
+            self.assertIs(real_aht_mod.bus, bus)
+            self.assertTrue(callable(real_afc_mod.load_config_prefix))
+            self.assertTrue(callable(real_aht_mod.load_config))
+            self.assertTrue(hasattr(AFCLane, "sync_to_extruder"))
+
+            # Verify overridden hooks exist on real Kalico `afcUnit`
+            for hook_name in (
+                "handle_connect",
+                "handle_ready",
+                "system_Test",
+                "prep_load",
+                "prep_post_load",
+                "eject_lane",
+                "lane_loaded",
+                "lane_loading",
+                "lane_unloading",
+                "lane_fault",
+                "lane_not_ready",
+            ):
+                self.assertTrue(
+                    hasattr(afcUnit, hook_name),
+                    f"Expected base hook {hook_name} on real Kalico afcUnit",
+                )
+
+        # 2. Verify dual-import fallback in `afc_qidi_box.py` when `extras.*` or
+        #    `klippy.configfile` is absent (e.g. `klippy.extras.*` or top-level `configfile`).
+        with _isolated_import_state():
+            alt_cfg = types.ModuleType("configfile")
+            alt_cfg.error = FakeConfigError  # type: ignore[attr-defined]
+            alt_klippy = types.ModuleType("klippy")
+            alt_klippy_extras = types.ModuleType("klippy.extras")
+            alt_afc_unit = types.ModuleType("klippy.extras.AFC_unit")
+
+            class AltRealBaseUnit:
+                pass
+
+            alt_afc_unit.afcUnit = AltRealBaseUnit  # type: ignore[attr-defined]
+            alt_afc_lane = types.ModuleType("klippy.extras.AFC_lane")
+            alt_afc_lane.AFCHomingPoints = FakeAFCHomingPoints  # type: ignore[attr-defined]
+            alt_afc_lane.AFCLaneState = FakeAFCLaneState  # type: ignore[attr-defined]
+            alt_afc_lane.AssistActive = FakeAssistActive  # type: ignore[attr-defined]
+            alt_afc_lane.MoveDirection = FakeMoveDirection  # type: ignore[attr-defined]
+            alt_afc_lane.SpeedMode = FakeSpeedMode  # type: ignore[attr-defined]
+
+            sys.modules["configfile"] = alt_cfg
+            sys.modules["klippy"] = alt_klippy
+            sys.modules["klippy.extras"] = alt_klippy_extras
+            sys.modules["klippy.extras.AFC_unit"] = alt_afc_unit
+            sys.modules["klippy.extras.AFC_lane"] = alt_afc_lane
+
+            alt_mod = _load_module_from_path(
+                "e2e_fallback_afc_qidi_box", AFC_QIDI_BOX_PY
+            )
+            self.assertTrue(issubclass(alt_mod.afcQidiBox, AltRealBaseUnit))
+            self.assertIs(alt_mod.config_error, FakeConfigError)
+
+    def test_b_oc_plugin_compatibility_include_sync_and_no_extras_collision(
+        self,
+    ) -> None:
+        manifest = OC_PLUGIN.load_manifest(str(PLUGIN_ROOT))
+        OC_PLUGIN.check_requires(manifest["requires"])
+        self.assertEqual(OC_PLUGIN.runs_on_text(manifest["requires"]), "SoC, SBC")
+
+        # 1. Zero module name collisions against all core files in target/kalico/klippy/extras/
+        self.assertTrue(KALICO_EXTRAS_DIR.is_dir(), f"Missing {KALICO_EXTRAS_DIR}")
+        builtin_entries = {p.name for p in KALICO_EXTRAS_DIR.iterdir()}
+        builtin_stems = {p.stem for p in KALICO_EXTRAS_DIR.glob("*.py")}
+        self.assertGreater(len(builtin_stems), 50)
+        for rel_extra in manifest["klippy_extras"]:
+            extra_filename = Path(rel_extra).name
+            extra_stem = Path(rel_extra).stem
+            self.assertNotIn(
+                extra_filename,
+                builtin_entries,
+                f"Plugin module {extra_filename} collides with target/kalico/klippy/extras/",
+            )
+            self.assertNotIn(
+                extra_stem,
+                builtin_stems,
+                f"Plugin stem {extra_stem} collides with target/kalico/klippy/extras/",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+
+            # 2. Verify `compat_problems` & `printer_memory_mb` across Creator5 + soc/sbc + 256MB/512MB
+            mem256 = tmpdir / "meminfo_256"
+            mem512 = tmpdir / "meminfo_512"
+            mem256.write_text("MemTotal:         229000 kB\n", encoding="utf-8")
+            mem512.write_text("MemTotal:         484000 kB\n", encoding="utf-8")
+
+            for mem_file, expected_mb in ((mem256, 256), (mem512, 512)):
+                with mock.patch.object(OC_PLUGIN, "MEMINFO", str(mem_file)):
+                    self.assertEqual(OC_PLUGIN.printer_memory_mb(), expected_mb)
+                    for mode in ("soc", "sbc"):
+                        fake_paths = types.SimpleNamespace(
+                            model="Creator5",
+                            mode=mode,
+                            config=str(tmpdir / "config"),
+                        )
+                        problems = OC_PLUGIN.compat_problems(
+                            fake_paths, manifest["requires"], warn=False
+                        )
+                        self.assertEqual(
+                            problems,
+                            [],
+                            f"Unexpected compat problem for Creator5/{mode}/{expected_mb}MB: {problems}",
+                        )
+                        # Also verify explicit Creator5 + memory_mb constraint check
+                        explicit_req = {
+                            "models": ["Creator5"],
+                            "modes": ["soc", "sbc"],
+                            "memory_mb": 256,
+                        }
+                        OC_PLUGIN.check_requires(explicit_req)
+                        self.assertEqual(
+                            OC_PLUGIN.compat_problems(
+                                fake_paths, explicit_req, warn=False
+                            ),
+                            [],
+                        )
+
+            # 3. Verify `_ensure_include` on a temporary copy of the real `printer.cfg`
+            cfg_dir = tmpdir / "config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            tmp_printer_cfg = cfg_dir / "printer.cfg"
+            shutil.copyfile(str(PRINTER_CFG), str(tmp_printer_cfg))
+            orig_printer_text = PRINTER_CFG.read_text(encoding="utf-8")
+            orig_save_idx = orig_printer_text.index("#*# <")
+            orig_save_block = orig_printer_text[orig_save_idx:]
+
+            added_first = OC_PLUGIN._ensure_include(
+                str(tmp_printer_cfg), OC_PLUGIN.KLIPPER_INCLUDE
+            )
+            self.assertTrue(added_first)
+            updated_text = tmp_printer_cfg.read_text(encoding="utf-8")
+            inc_idx = updated_text.index(OC_PLUGIN.KLIPPER_INCLUDE)
+            save_idx = updated_text.index("#*# <")
+            self.assertLess(
+                inc_idx,
+                save_idx,
+                "[include plugins/*.cfg] must be inserted before SAVE_CONFIG",
+            )
+            self.assertTrue(
+                updated_text.endswith(orig_save_block),
+                "SAVE_CONFIG block in printer.cfg must remain 100% intact",
+            )
+
+            # Second call must be idempotent
+            added_second = OC_PLUGIN._ensure_include(
+                str(tmp_printer_cfg), OC_PLUGIN.KLIPPER_INCLUDE
+            )
+            self.assertFalse(added_second)
+            self.assertEqual(
+                tmp_printer_cfg.read_text(encoding="utf-8").count(
+                    OC_PLUGIN.KLIPPER_INCLUDE
+                ),
+                1,
+            )
+
+            # 4. Dry-run `OC_PLUGIN.sync()` with real `target/kalico/klippy/extras` as `p.builtin`
+            plugins_dir = tmpdir / "plugins_store"
+            staged_plugin = plugins_dir / "qidi-box"
+            shutil.copytree(
+                str(PLUGIN_ROOT),
+                str(staged_plugin),
+                ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
+            )
+            klippy_plugins_dir = tmpdir / "klippy_plugins"
+            klippy_plugins_dir.mkdir(parents=True, exist_ok=True)
+            moonraker_components_dir = tmpdir / "moonraker_components"
+            moonraker_components_dir.mkdir(parents=True, exist_ok=True)
+            tmp_moonraker_conf = cfg_dir / "moonraker.conf"
+            tmp_moonraker_conf.write_text("[server]\nhost: 0.0.0.0\n", encoding="utf-8")
+
+            p = types.SimpleNamespace(
+                tunneled=False,
+                plugins=str(plugins_dir),
+                klipper=str(KALICO_ROOT),
+                config=str(cfg_dir),
+                builtin=str(KALICO_EXTRAS_DIR),
+                extras=str(klippy_plugins_dir),
+                components=str(moonraker_components_dir),
+                klipper_cfg=str(cfg_dir / "plugins"),
+                moonraker_cfg=str(cfg_dir / "plugins" / "moonraker"),
+                state=str(plugins_dir / "state.json"),
+                data=str(plugins_dir / ".data"),
+                run=str(plugins_dir / ".run"),
+                logs=str(plugins_dir / ".logs"),
+                mode="soc",
+                model="Creator5",
+                catalog=str(OC_CATALOG_JSON),
+                catalog_cache=str(plugins_dir / ".catalog.json"),
+            )
+
+            recorded_links: Dict[str, str] = {}
+            can_symlink = _os_supports_unprivileged_symlinks(tmpdir)
+
+            if can_symlink:
+                sync_problems = OC_PLUGIN.sync(p, klipper=True, moonraker=True)
+            else:
+                # Standard Windows without Developer Mode raises WinError 1314 on os.symlink;
+                # shim `_link` / `_owned` so `oc_plugin.sync()` still runs every path & collision check.
+                def _win_safe_owned(link: str, _p: Any) -> bool:
+                    return os.path.normcase(link) in recorded_links
+
+                def _win_safe_link(target: str, link: str, p_obj: Any) -> None:
+                    if os.path.lexists(link) and not _win_safe_owned(link, p_obj):
+                        raise OC_PLUGIN.PluginError(
+                            f"{link} already exists and is not a plugin link"
+                        )
+                    os.makedirs(os.path.dirname(link), exist_ok=True)
+                    shutil.copyfile(target, link)
+                    recorded_links[os.path.normcase(link)] = target
+
+                with mock.patch.object(
+                    OC_PLUGIN, "_link", side_effect=_win_safe_link
+                ), mock.patch.object(
+                    OC_PLUGIN, "_owned", side_effect=_win_safe_owned
+                ):
+                    sync_problems = OC_PLUGIN.sync(p, klipper=True, moonraker=True)
+
+            self.assertEqual(sync_problems, [])
+            expected_afc_link = klippy_plugins_dir / "afc_qidi_box.py"
+            expected_aht_link = klippy_plugins_dir / "qidi_aht20.py"
+            expected_cfg_link = cfg_dir / "plugins" / "qidi-box.cfg"
+            expected_menu_cfg = cfg_dir / "plugins" / "_oc-plugins.cfg"
+            expected_keep_conf = (
+                cfg_dir / "plugins" / "moonraker" / "00-oc-plugins.conf"
+            )
+
+            self.assertTrue(os.path.lexists(expected_afc_link))
+            self.assertTrue(os.path.lexists(expected_aht_link))
+            self.assertTrue(os.path.lexists(expected_cfg_link))
+            self.assertTrue(expected_menu_cfg.is_file())
+            self.assertTrue(expected_keep_conf.is_file())
+            self.assertIn(
+                "'id': 'qidi-box'",
+                expected_menu_cfg.read_text(encoding="utf-8"),
+            )
+            if can_symlink:
+                self.assertEqual(
+                    Path(os.path.realpath(expected_afc_link)),
+                    (staged_plugin / "klippy" / "afc_qidi_box.py").resolve(),
+                )
+                self.assertEqual(
+                    Path(os.path.realpath(expected_cfg_link)),
+                    (staged_plugin / "config" / "qidi_box.cfg").resolve(),
+                )
+            else:
+                self.assertEqual(
+                    Path(recorded_links[os.path.normcase(str(expected_afc_link))]).resolve(),
+                    (staged_plugin / "klippy" / "afc_qidi_box.py").resolve(),
+                )
+                self.assertEqual(
+                    Path(recorded_links[os.path.normcase(str(expected_cfg_link))]).resolve(),
+                    (staged_plugin / "config" / "qidi_box.cfg").resolve(),
+                )
+
+    def test_c_real_opencreator_fs_config_merge_adr003_invariants(self) -> None:
+        for cfg_path in (
+            PRINTER_CREATOR5_CFG,
+            PRINTER_AFC_STANDALONE_CFG,
+            QIDI_BOX_CFG,
+        ):
+            self.assertTrue(cfg_path.is_file(), f"Missing config file {cfg_path}")
+
+        def _new_parser() -> configparser.RawConfigParser:
+            return configparser.RawConfigParser(
+                strict=False, inline_comment_prefixes=("#", ";")
+            )
+
+        creator5_only = _new_parser()
+        creator5_only.read(str(PRINTER_CREATOR5_CFG), encoding="utf-8")
+
+        qidi_only = _new_parser()
+        qidi_only.read(str(QIDI_BOX_CFG), encoding="utf-8")
+
+        merged = _new_parser()
+        read_files = merged.read(
+            [
+                str(PRINTER_CREATOR5_CFG),
+                str(PRINTER_AFC_STANDALONE_CFG),
+                str(QIDI_BOX_CFG),
+            ],
+            encoding="utf-8",
+        )
+        self.assertEqual(len(read_files), 3)
+
+        # ADR-003 Point 1: Lowercase `[afc_qidi_box QidiBox_1]` + explicit lane fields + no UART current
+        self.assertTrue(merged.has_section("afc_qidi_box QidiBox_1"))
+        self.assertFalse(merged.has_section("AFC_qidi_box QidiBox_1"))
+        qidi_sections = qidi_only.sections()
+        self.assertLess(
+            qidi_sections.index("qidi_aht20"),
+            qidi_sections.index("temperature_sensor QidiBox_1_dryer_air"),
+            "[qidi_aht20] must be loaded before [temperature_sensor QidiBox_1_dryer_air]",
+        )
+
+        expected_load_pins = [
+            "!eheaterboard:PC13",
+            "!eheaterboard:PC14",
+            "!eheaterboard:PC3",
+            "!eheaterboard:PA2",
+        ]
+        for idx, expected_pin in enumerate(expected_load_pins):
+            lane_sec = f"AFC_stepper lane{idx + 1}"
+            self.assertTrue(merged.has_section(lane_sec))
+            self.assertEqual(merged.get(lane_sec, "unit"), f"QidiBox_1:{idx + 1}")
+            self.assertEqual(merged.get(lane_sec, "hub"), "direct")
+            self.assertEqual(merged.get(lane_sec, "extruder"), f"extruder{idx}")
+            self.assertEqual(merged.get(lane_sec, "map"), f"T{idx}")
+            self.assertEqual(merged.get(lane_sec, "prep"), f"!QidiBox_1:TRG{idx + 1}")
+            self.assertEqual(merged.get(lane_sec, "load"), expected_pin)
+            self.assertFalse(merged.has_option(lane_sec, "print_current"))
+            self.assertFalse(merged.has_option(lane_sec, "run_current"))
+
+        # ADR-003 Point 2: `[AFC_extruder extruder0..3]` preserve `pin_tool_start` AND add `tool_stn`
+        self.assertFalse(
+            merged.has_section("AFC_extruder extruder"),
+            "Must NOT create [AFC_extruder extruder]; Creator 5 uses extruder0..3",
+        )
+        for idx, expected_pin in enumerate(expected_load_pins):
+            ext_sec = f"AFC_extruder extruder{idx}"
+            self.assertTrue(merged.has_section(ext_sec))
+            self.assertEqual(merged.get(ext_sec, "pin_tool_start"), expected_pin)
+            self.assertEqual(merged.get(ext_sec, "toolchanger_unit"), "Tools")
+            self.assertEqual(merged.get(ext_sec, "map"), f"T{idx}")
+            self.assertEqual(merged.getint(ext_sec, "tool_stn"), 70)
+            self.assertEqual(merged.getint(ext_sec, "tool_stn_unload"), 100)
+            self.assertEqual(merged.getint(ext_sec, "tool_load_speed"), 6)
+            self.assertEqual(merged.getint(ext_sec, "tool_unload_speed"), 10)
+
+        # ADR-003 Point 3: `[gcode_macro C5_PRINT_STOP]` 100% untouched; `CHANGE_TOOL`/`TOOL_LOAD` replaced
+        self.assertFalse(
+            qidi_only.has_section("gcode_macro C5_PRINT_STOP"),
+            "qidi_box.cfg must NOT override [gcode_macro C5_PRINT_STOP]",
+        )
+        orig_stop_items = dict(creator5_only.items("gcode_macro C5_PRINT_STOP"))
+        merged_stop_items = dict(merged.items("gcode_macro C5_PRINT_STOP"))
+        self.assertEqual(merged_stop_items, orig_stop_items)
+        self.assertIn("TURN_OFF_HEATERS", merged_stop_items["gcode"])
+        self.assertIn("C5_TOOL_DOCK", merged_stop_items["gcode"])
+        self.assertIn("M84", merged_stop_items["gcode"])
+
+        change_tool_gcode = merged.get("gcode_macro CHANGE_TOOL", "gcode")
+        self.assertEqual(
+            merged.get("gcode_macro CHANGE_TOOL", "rename_existing"),
+            "_AFC_CHANGE_TOOL",
+        )
+        self.assertIn("printer['AFC_stepper ' ~ lane]", change_tool_gcode)
+        self.assertNotIn("AFC_lane", change_tool_gcode)
+        self.assertIn("_QIDIBOX_AUTOLOAD LANE={lane}", change_tool_gcode)
+        self.assertIn("C5_LOAD_FILAMENT", change_tool_gcode)
+
+        tool_load_gcode = merged.get("gcode_macro TOOL_LOAD", "gcode")
+        self.assertEqual(
+            merged.get("gcode_macro TOOL_LOAD", "rename_existing"),
+            "_AFC_TOOL_LOAD",
+        )
+        self.assertIn("AFC_SET_SPOOL_TEMP", tool_load_gcode)
+        self.assertIn("_AFC_TOOL_LOAD {rawparams}", tool_load_gcode)
+        self.assertIn("C5_LOAD_FILAMENT", tool_load_gcode)
+
+        # ADR-003 Point 4 & Hardware Safety: named PID profile `calibrated`, min_temp >= 5, shutdown_speed: 0
+        self.assertEqual(
+            merged.get("afc_qidi_box QidiBox_1", "dryer_pid_profile"),
+            "calibrated",
+        )
+        self.assertLessEqual(
+            merged.getfloat("afc_qidi_box QidiBox_1", "dryer_max_temp"), 65.0
+        )
+        self.assertIn(
+            "PROFILE=calibrated",
+            merged.get("gcode_macro QIDIBOX_DRYER_PID_CALIBRATE", "gcode"),
+        )
+        for temp_sec in (
+            "temperature_sensor QidiBox_1",
+            "temperature_sensor QidiBox_1_dryer_air",
+            "heater_generic QidiBox_1_dryer",
+            "temperature_sensor QidiBox_1_heater_a",
+            "temperature_sensor QidiBox_1_heater_b",
+        ):
+            self.assertGreaterEqual(
+                merged.getfloat(temp_sec, "min_temp"),
+                5.0,
+                f"{temp_sec} must enforce min_temp >= 5",
+            )
+        for fan_sec in (
+            "heater_fan QidiBox_1_dryer_fan_a",
+            "heater_fan QidiBox_1_dryer_fan_b",
+            "controller_fan QidiBox_1_board_fan",
+        ):
+            self.assertEqual(
+                merged.getfloat(fan_sec, "shutdown_speed"),
+                0.0,
+                f"{fan_sec} must set shutdown_speed: 0 against USB brown-out",
+            )
 
 
 if __name__ == "__main__":

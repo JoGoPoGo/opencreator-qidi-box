@@ -18,16 +18,29 @@ import logging
 import math
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
-from klippy.configfile import error as config_error
+try:
+    from klippy.configfile import error as config_error
+except ImportError:
+    from configfile import error as config_error  # type: ignore[no-redef]
 
-from extras.AFC_lane import (
-    AFCHomingPoints,
-    AFCLaneState,
-    AssistActive,
-    MoveDirection,
-    SpeedMode,
-)
-from extras.AFC_unit import afcUnit
+try:
+    from extras.AFC_lane import (
+        AFCHomingPoints,
+        AFCLaneState,
+        AssistActive,
+        MoveDirection,
+        SpeedMode,
+    )
+    from extras.AFC_unit import afcUnit
+except ImportError:
+    from klippy.extras.AFC_lane import (  # type: ignore[no-redef]
+        AFCHomingPoints,
+        AFCLaneState,
+        AssistActive,
+        MoveDirection,
+        SpeedMode,
+    )
+    from klippy.extras.AFC_unit import afcUnit  # type: ignore[no-redef]
 
 if TYPE_CHECKING:
     from configfile import ConfigWrapper
