@@ -6,14 +6,17 @@ Implements `afcQidiBox(afcUnit)` for `[afc_qidi_box <name>]` per `docs/PLUGIN-BL
   `unit_load_lane` / `unit_unload_lane` / `finish_unload` (`sensor_to_gears` +
   synced catch with `update_current=False`), spool lifecycle (`system_Test`,
   `prep_load`, `prep_post_load`, `eject_lane`), and discrete white/red slot LEDs.
-- WP3 extension hooks (config & state prepared): Dryer G-codes, spool rotation,
-  `PROFILE=calibrated` PID autoload, and Python-level `C5_PRINT_STOP` safety hook.
+- WP3: Dryer G-codes (`AFC_QIDIBOX_DRY`, `AFC_QIDIBOX_DRY_STOP`) with NTC sensor
+  plausibility checks, print-safe unloaded spool rotation (`ROTATE=1`),
+  `PROFILE=calibrated` PID autoload in `handle_ready` (ADR-003 Trap 4), and
+  fail-safe Python wrapping of `C5_PRINT_STOP` + `klippy:shutdown` (ADR-003 Trap 3).
 """
 
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple
+import math
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 from klippy.configfile import error as config_error
 
@@ -35,6 +38,60 @@ if TYPE_CHECKING:
 PIN_MIN_TIME = 0.100
 SLOTS_PER_UNIT = 4
 PARK_MAX_TRIES = 5
+
+DRYER_MIN_TEMP = 20.0
+DRYER_HARD_MAX_TEMP = 65.0
+DRYER_MAX_DURATION_MIN = 1440.0
+NTC_MIN_VALID_TEMP = 5.0
+NTC_MAX_VALID_TEMP = 125.0
+
+
+class _MinimalGcmdParams:
+    """Fallback parameter carrier if `gcode.create_gcode_command` is unavailable."""
+
+    def __init__(self, params: Dict[str, str], commandline: str = "") -> None:
+        self._params = dict(params)
+        self._commandline = commandline
+
+    def get(self, name: str, default: Any = None) -> Any:
+        return self._params.get(name, default)
+
+    def get_int(
+        self,
+        name: str,
+        default: Any = None,
+        minval: Optional[int] = None,
+        maxval: Optional[int] = None,
+    ) -> Any:
+        val = self._params.get(name, None)
+        if val is None:
+            return default
+        ival = int(val)
+        if minval is not None and ival < minval:
+            raise ValueError(f"{name} < {minval}")
+        if maxval is not None and ival > maxval:
+            raise ValueError(f"{name} > {maxval}")
+        return ival
+
+    def get_float(
+        self,
+        name: str,
+        default: Any = None,
+        minval: Optional[float] = None,
+        maxval: Optional[float] = None,
+    ) -> Any:
+        val = self._params.get(name, None)
+        if val is None:
+            return default
+        fval = float(val)
+        if minval is not None and fval < minval:
+            raise ValueError(f"{name} < {minval}")
+        if maxval is not None and fval > maxval:
+            raise ValueError(f"{name} > {maxval}")
+        return fval
+
+    def get_commandline(self) -> str:
+        return self._commandline
 
 
 class afcQidiBox(afcUnit):
@@ -100,19 +157,23 @@ class afcQidiBox(afcUnit):
             config.getlist("dryer_ntc_sensors", ())
         )
 
-        # WP3 runtime state placeholders (no threads/daemons)
+        # WP3 runtime state (pure reactor timers/callbacks; no threads/daemons)
         self._dryer_timer: Any = None
         self._rotate_timer: Any = None
         self._dryer_active: bool = False
+        self._dryer_target_temp: float = 0.0
         self._rotate_active: bool = False
+        self._rotation_in_progress: bool = False
         self._dryer_end_time: Optional[float] = None
         self._c5_print_stop_wrapped: bool = False
+        self._dryer_cmds_registered: bool = False
 
         # Discrete red/white slot LEDs (slots 1..4)
         self._slot_led_pins: Dict[int, Dict[str, Any]] = {}
         self._led_min_time: Dict[Tuple[int, str], float] = {}
         self._led_last_value: Dict[Tuple[int, str], float] = {}
         self._init_slot_leds(config)
+        self._register_dryer_commands()
 
         # ADR-003 Trap 1a: bind AFC_stepper endstops during klippy:mcu_identify
         # because AFCLane._get_steppers() only searches sections starting with "AFC_".
@@ -232,6 +293,7 @@ class afcQidiBox(afcUnit):
     def handle_connect(self) -> None:
         """Register unit with AFC and subscribe to non-critical MCU events."""
         super().handle_connect()
+        self._register_dryer_commands()
         mcu_obj = self._resolve_mcu()
         if mcu_obj is not None:
             if hasattr(mcu_obj, "get_non_critical_disconnect_event_name"):
@@ -246,10 +308,13 @@ class afcQidiBox(afcUnit):
                 )
 
     def handle_ready(self) -> None:
-        """Sort lanes on klippy:ready (WP3 adds PID autoload & C5_PRINT_STOP hook)."""
+        """Sort lanes, autoload calibrated dryer PID profile, and wrap C5_PRINT_STOP."""
         super().handle_ready()
+        self._autoload_dryer_pid_profile()
+        self._wrap_c5_print_stop()
 
     def _handle_mcu_disconnect(self) -> None:
+        self._stop_dryer_safe()
         self._reset_led_cache()
         self.logger.warning(f"Qidi Box MCU '{self.mcu_name}' disconnected.")
 
@@ -258,14 +323,521 @@ class afcQidiBox(afcUnit):
         self.logger.info(f"Qidi Box MCU '{self.mcu_name}' reconnected.")
 
     def _handle_shutdown(self) -> None:
-        """Clean up local state on klippy:shutdown (WP3 stops dryer timers here)."""
+        """Stop dryer/rotation timers immediately and clear LED cache on shutdown."""
+        self._stop_dryer_safe()
         self._reset_led_cache()
 
     def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        ts = self.reactor.monotonic() if eventtime is None else eventtime
         status = super().get_status(eventtime)
         status["type"] = self.type
         status["mcu_online"] = self._is_mcu_online()
+        status["dryer_active"] = bool(self._dryer_active)
+        status["dryer_target_temp"] = (
+            round(self._dryer_target_temp, 1) if self._dryer_active else 0.0
+        )
+        if self._dryer_active and self._dryer_end_time is not None:
+            remaining_min = max(0.0, (self._dryer_end_time - ts) / 60.0)
+            status["dryer_remaining_min"] = round(remaining_min, 1)
+        else:
+            status["dryer_remaining_min"] = 0.0
+        status["dryer_rotate_active"] = bool(
+            self._dryer_active and self._rotate_active
+        )
+        status["humidity"] = self._read_dryer_humidity(ts)
         return status
+
+    # ------------------------------------------------------------------
+    # WP3: Dryer G-codes, Spool Rotation, PID Autoload & C5_PRINT_STOP Hook
+    # ------------------------------------------------------------------
+
+    cmd_AFC_QIDIBOX_DRY_help = (
+        "Start Qidi Box filament dryer: "
+        "AFC_QIDIBOX_DRY UNIT=<name> [TEMP=50] [DURATION=240] [ROTATE=0|1]"
+    )
+    cmd_AFC_QIDIBOX_DRY_STOP_help = (
+        "Stop Qidi Box filament dryer and spool rotation: "
+        "AFC_QIDIBOX_DRY_STOP UNIT=<name>"
+    )
+
+    def _register_dryer_commands(self) -> None:
+        """Register muxed dryer G-code commands once for `UNIT=<self.name>`."""
+        if self._dryer_cmds_registered:
+            return
+        if not hasattr(self.gcode, "register_mux_command"):
+            return
+        self.gcode.register_mux_command(
+            "AFC_QIDIBOX_DRY",
+            "UNIT",
+            self.name,
+            self.cmd_AFC_QIDIBOX_DRY,
+            desc=self.cmd_AFC_QIDIBOX_DRY_help,
+        )
+        self.gcode.register_mux_command(
+            "AFC_QIDIBOX_DRY_STOP",
+            "UNIT",
+            self.name,
+            self.cmd_AFC_QIDIBOX_DRY_STOP,
+            desc=self.cmd_AFC_QIDIBOX_DRY_STOP_help,
+        )
+        self._dryer_cmds_registered = True
+
+    def _iter_unit_lanes(self) -> List[AFCLane]:
+        """Return all lanes belonging to this unit without duplicates."""
+        seen: Dict[str, AFCLane] = {}
+        for lane_name, lane in self.lanes.items():
+            seen[lane_name] = lane
+        for _, lane in self.printer.lookup_objects("AFC_stepper"):
+            if getattr(lane, "unit", None) == self.name:
+                lane_name = getattr(lane, "name", "")
+                if lane_name and lane_name not in seen:
+                    seen[lane_name] = lane
+        return list(seen.values())
+
+    def _lookup_dryer_heater(self) -> Tuple[Any, Any]:
+        """Return `(pheaters, heater)` for `self.dryer_heater_name` or `(None, None)`."""
+        if not self.dryer_heater_name:
+            return None, None
+        pheaters = self.printer.lookup_object("heaters", None)
+        if pheaters is None or not hasattr(pheaters, "lookup_heater"):
+            return pheaters, None
+        try:
+            heater = pheaters.lookup_heater(self.dryer_heater_name)
+        except Exception:
+            return pheaters, None
+        return pheaters, heater
+
+    def _set_dryer_heater_temp(self, temp: float) -> None:
+        """Set dryer heater target via Kalico `pheaters.set_temperature` with safe fallback."""
+        pheaters, heater = self._lookup_dryer_heater()
+        if heater is None:
+            return
+        is_shutdown = (
+            hasattr(self.printer, "is_shutdown") and self.printer.is_shutdown()
+        )
+        if (
+            pheaters is not None
+            and hasattr(pheaters, "set_temperature")
+            and not is_shutdown
+        ):
+            try:
+                pheaters.set_temperature(heater, temp, wait=False)
+                return
+            except Exception as exc:
+                logging.debug(
+                    "QidiBox %s: pheaters.set_temperature(%.1f) fallback to heater.set_temp: %s",
+                    self.name,
+                    temp,
+                    exc,
+                )
+        if hasattr(heater, "set_temp"):
+            heater.set_temp(temp)
+
+    def _stop_dryer_safe(self) -> None:
+        """Immediately disarm dryer/rotation timers and force dryer target temp to 0.0 C."""
+        self._dryer_active = False
+        self._rotate_active = False
+        self._dryer_target_temp = 0.0
+        self._dryer_end_time = None
+
+        never = getattr(self.reactor, "NEVER", 9999999999999999.0)
+        if self._dryer_timer is not None and hasattr(self.reactor, "update_timer"):
+            try:
+                self.reactor.update_timer(self._dryer_timer, never)
+            except Exception as exc:
+                logging.debug(
+                    "QidiBox %s: failed to disarm dryer timer: %s", self.name, exc
+                )
+        if self._rotate_timer is not None and hasattr(self.reactor, "update_timer"):
+            try:
+                self.reactor.update_timer(self._rotate_timer, never)
+            except Exception as exc:
+                logging.debug(
+                    "QidiBox %s: failed to disarm rotate timer: %s", self.name, exc
+                )
+
+        try:
+            self._set_dryer_heater_temp(0.0)
+        except Exception as exc:
+            logging.debug(
+                "QidiBox %s: error forcing dryer heater to 0.0 C: %s",
+                self.name,
+                exc,
+            )
+
+    def _read_dryer_humidity(self, eventtime: float) -> Optional[float]:
+        """Read relative humidity from `self.dryer_humidity_sensor` if available."""
+        if not self.dryer_humidity_sensor:
+            return None
+        candidates = [self.dryer_humidity_sensor]
+        if " " in self.dryer_humidity_sensor:
+            short_name = self.dryer_humidity_sensor.split(None, 1)[1]
+            for alt_prefix in ("qidi_aht20", "aht10"):
+                alt_name = f"{alt_prefix} {short_name}"
+                if alt_name not in candidates:
+                    candidates.append(alt_name)
+        for obj_name in candidates:
+            sensor_obj = self.printer.lookup_object(obj_name, None)
+            if sensor_obj is None or not hasattr(sensor_obj, "get_status"):
+                continue
+            try:
+                st = sensor_obj.get_status(eventtime)
+            except Exception:
+                continue
+            if isinstance(st, dict):
+                hum = st.get("humidity")
+                if isinstance(hum, (int, float)) and not isinstance(hum, bool):
+                    return round(float(hum), 2)
+        return None
+
+    def _validate_dryer_ntc_sensors(self, eventtime: float, gcmd: Any) -> None:
+        """Verify all configured heater NTC monitors exist and report 5.0..125.0 C."""
+        for sensor_name in self.dryer_ntc_sensors:
+            sensor_obj = self.printer.lookup_object(sensor_name, None)
+            if sensor_obj is None or not hasattr(sensor_obj, "get_status"):
+                self._stop_dryer_safe()
+                raise gcmd.error(
+                    f"Cannot start {self.name} dryer: NTC safety sensor "
+                    f"'{sensor_name}' is missing."
+                )
+            try:
+                st = sensor_obj.get_status(eventtime)
+            except Exception as exc:
+                self._stop_dryer_safe()
+                raise gcmd.error(
+                    f"Cannot start {self.name} dryer: failed to read NTC sensor "
+                    f"'{sensor_name}': {exc}"
+                )
+            temp_val = st.get("temperature") if isinstance(st, dict) else None
+            if (
+                temp_val is None
+                or isinstance(temp_val, bool)
+                or not isinstance(temp_val, (int, float))
+                or math.isnan(float(temp_val))
+                or float(temp_val) < NTC_MIN_VALID_TEMP
+                or float(temp_val) > NTC_MAX_VALID_TEMP
+            ):
+                self._stop_dryer_safe()
+                raise gcmd.error(
+                    f"Cannot start {self.name} dryer: NTC sensor '{sensor_name}' "
+                    f"temperature {temp_val!r} C is outside safe range "
+                    f"[{NTC_MIN_VALID_TEMP:.1f}, {NTC_MAX_VALID_TEMP:.1f}] C."
+                )
+
+    def cmd_AFC_QIDIBOX_DRY(self, gcmd: Any) -> None:
+        """Start filament drying with safety pre-checks, timeout timer, and optional spool rotation."""
+        if not self._is_mcu_online():
+            self._stop_dryer_safe()
+            raise gcmd.error(
+                f"Cannot start {self.name} dryer: Qidi Box MCU '{self.mcu_name}' is offline."
+            )
+
+        if not self.dryer_heater_name:
+            self._stop_dryer_safe()
+            raise gcmd.error(
+                f"Cannot start {self.name} dryer: no 'dryer_heater' configured."
+            )
+
+        pheaters, heater = self._lookup_dryer_heater()
+        if pheaters is None or heater is None:
+            self._stop_dryer_safe()
+            raise gcmd.error(
+                f"Cannot start {self.name} dryer: heater '{self.dryer_heater_name}' not found."
+            )
+
+        temp = gcmd.get_float("TEMP", self.dryer_default_temp)
+        duration = gcmd.get_float("DURATION", float(self.dryer_default_duration))
+        rotate_int = gcmd.get_int("ROTATE", 0)
+
+        effective_max_temp = min(self.dryer_max_temp, DRYER_HARD_MAX_TEMP)
+        if temp < DRYER_MIN_TEMP or temp > effective_max_temp:
+            self._stop_dryer_safe()
+            raise gcmd.error(
+                f"Invalid TEMP={temp:.1f} C for {self.name} dryer: must be between "
+                f"{DRYER_MIN_TEMP:.1f} C and {effective_max_temp:.1f} C."
+            )
+
+        if duration <= 0.0 or duration > DRYER_MAX_DURATION_MIN:
+            self._stop_dryer_safe()
+            raise gcmd.error(
+                f"Invalid DURATION={duration} min for {self.name} dryer: must be "
+                f"between 1 and {int(DRYER_MAX_DURATION_MIN)} minutes."
+            )
+
+        if rotate_int not in (0, 1):
+            self._stop_dryer_safe()
+            raise gcmd.error(
+                f"Invalid ROTATE={rotate_int} for {self.name} dryer: must be 0 or 1."
+            )
+
+        now = self.reactor.monotonic()
+        self._validate_dryer_ntc_sensors(now, gcmd)
+
+        # Activate dryer heater and schedule automatic shutoff timer
+        self._set_dryer_heater_temp(float(temp))
+        self._dryer_active = True
+        self._dryer_target_temp = float(temp)
+        self._dryer_end_time = now + (float(duration) * 60.0)
+        self._rotate_active = bool(rotate_int == 1)
+
+        never = getattr(self.reactor, "NEVER", 9999999999999999.0)
+        if self._dryer_timer is None:
+            self._dryer_timer = self.reactor.register_timer(
+                self._dryer_timeout_event, never
+            )
+        self.reactor.update_timer(self._dryer_timer, self._dryer_end_time)
+
+        if self._rotate_active:
+            if self._rotate_timer is None:
+                self._rotate_timer = self.reactor.register_timer(
+                    self._rotate_timer_event, never
+                )
+            self.reactor.update_timer(
+                self._rotate_timer, now + self.dry_rotate_interval
+            )
+        elif self._rotate_timer is not None:
+            self.reactor.update_timer(self._rotate_timer, never)
+
+        msg = (
+            f"QidiBox {self.name}: dryer started at {temp:.1f} C for "
+            f"{duration:.0f} min (ROTATE={rotate_int})."
+        )
+        if hasattr(gcmd, "respond_info"):
+            gcmd.respond_info(msg)
+        else:
+            self.logger.info(msg)
+
+    def cmd_AFC_QIDIBOX_DRY_STOP(self, gcmd: Any) -> None:
+        """Stop filament drying, disarm timers, and set target temperature to 0.0 C."""
+        self._stop_dryer_safe()
+        msg = f"QidiBox {self.name}: dryer stopped."
+        if hasattr(gcmd, "respond_info"):
+            gcmd.respond_info(msg)
+        else:
+            self.logger.info(msg)
+
+    def _dryer_timeout_event(self, eventtime: float) -> float:
+        """Reactor timer callback firing once `DURATION` minutes have elapsed."""
+        self._stop_dryer_safe()
+        self.logger.info(
+            f"QidiBox {self.name}: dryer duration elapsed, heater turned off."
+        )
+        return getattr(self.reactor, "NEVER", 9999999999999999.0)
+
+    def _is_printing_active(self, eventtime: Optional[float] = None) -> bool:
+        """Return True whenever a print is active so rotation never touches toolhead."""
+        if self.afc is not None and hasattr(self.afc, "function"):
+            try:
+                if self.afc.function.in_print():
+                    return True
+            except Exception:
+                pass
+        print_stats = self.printer.lookup_object("print_stats", None)
+        if print_stats is not None:
+            ps_state = getattr(print_stats, "state", None)
+            if ps_state is None and hasattr(print_stats, "get_status"):
+                ts = self.reactor.monotonic() if eventtime is None else eventtime
+                try:
+                    ps_state = print_stats.get_status(ts).get("state")
+                except Exception:
+                    ps_state = None
+            if ps_state == "printing":
+                return True
+        return False
+
+    def _rotate_timer_event(self, eventtime: float) -> float:
+        """Non-blocking reactor timer tick that delegates motion to `register_callback`."""
+        never = getattr(self.reactor, "NEVER", 9999999999999999.0)
+        if (
+            not self._dryer_active
+            or not self._rotate_active
+            or not self._is_mcu_online()
+        ):
+            return never
+        if self._dryer_end_time is not None and eventtime >= self._dryer_end_time:
+            return never
+
+        # Completely skip rotation tick while printing or while another command holds gcode lock
+        if self._is_printing_active(eventtime) or self._rotation_in_progress:
+            return eventtime + self.dry_rotate_interval
+
+        mutex = (
+            self.gcode.get_mutex() if hasattr(self.gcode, "get_mutex") else None
+        )
+        if mutex is not None and hasattr(mutex, "test") and mutex.test():
+            return eventtime + self.dry_rotate_interval
+
+        self.reactor.register_callback(self._execute_dry_rotation_callback)
+        return eventtime + self.dry_rotate_interval
+
+    def _execute_dry_rotation_callback(self, eventtime: float) -> None:
+        """Execute unloaded spool rotation inside a pause-safe reactor callback greenlet."""
+        if (
+            not self._dryer_active
+            or not self._rotate_active
+            or not self._is_mcu_online()
+            or self._rotation_in_progress
+            or self._is_printing_active(eventtime)
+        ):
+            return
+
+        mutex = (
+            self.gcode.get_mutex() if hasattr(self.gcode, "get_mutex") else None
+        )
+        if mutex is not None and hasattr(mutex, "test") and mutex.test():
+            return
+
+        def _rotate_free_lanes() -> None:
+            self._rotation_in_progress = True
+            try:
+                for lane in self._iter_unit_lanes():
+                    if (
+                        not self._dryer_active
+                        or not self._rotate_active
+                        or not self._is_mcu_online()
+                        or self._is_printing_active(self.reactor.monotonic())
+                    ):
+                        break
+                    # Only rotate completely free/unloaded lanes
+                    if (
+                        lane.prep_state
+                        or lane.raw_load_state
+                        or lane.tool_loaded
+                    ):
+                        continue
+                    try:
+                        lane.move(
+                            -self.dry_rotate_length,
+                            self.dry_rotate_speed,
+                            lane.long_moves_accel,
+                            gcmd="dryer_rotate",
+                        )
+                    except Exception as exc:
+                        logging.warning(
+                            "QidiBox %s: dry spool rotation skipped/failed on %s: %s",
+                            self.name,
+                            getattr(lane, "name", "?"),
+                            exc,
+                        )
+                    finally:
+                        self._safe_disable_lane(lane)
+            finally:
+                self._rotation_in_progress = False
+
+        if mutex is not None and hasattr(mutex, "__enter__"):
+            with mutex:
+                _rotate_free_lanes()
+        else:
+            _rotate_free_lanes()
+
+    def _autoload_dryer_pid_profile(self) -> None:
+        """ADR-003 Trap 4: autoload saved named PID profile (default 'calibrated') on ready."""
+        if not self.dryer_heater_name or not self.dryer_pid_profile:
+            return
+        _, heater = self._lookup_dryer_heater()
+        if heater is None:
+            return
+
+        pmgr = getattr(heater, "pmgr", None)
+        profiles = getattr(pmgr, "profiles", None)
+        if (
+            pmgr is None
+            or not isinstance(profiles, dict)
+            or self.dryer_pid_profile not in profiles
+        ):
+            return
+
+        cmd_line = (
+            f"PID_PROFILE HEATER={self.dryer_heater_name} "
+            f"LOAD={self.dryer_pid_profile} VERBOSE=none"
+        )
+        params = {
+            "HEATER": self.dryer_heater_name,
+            "LOAD": self.dryer_pid_profile,
+            "VERBOSE": "none",
+        }
+        try:
+            if hasattr(self.gcode, "create_gcode_command"):
+                gcmd = self.gcode.create_gcode_command(
+                    "PID_PROFILE", cmd_line, params
+                )
+            else:
+                gcmd = _MinimalGcmdParams(params, cmd_line)
+            pmgr.load_profile(self.dryer_pid_profile, gcmd, False)
+            self.logger.info(
+                f"QidiBox {self.name}: loaded PID profile '{self.dryer_pid_profile}' "
+                f"for dryer heater '{self.dryer_heater_name}'."
+            )
+        except Exception as exc:
+            logging.warning(
+                "QidiBox %s: failed to autoload PID profile '%s' for '%s': %s",
+                self.name,
+                self.dryer_pid_profile,
+                self.dryer_heater_name,
+                exc,
+            )
+
+    def _wrap_c5_print_stop(self) -> None:
+        """ADR-003 Trap 3: fail-safe, idempotent Python wrapper around `C5_PRINT_STOP`."""
+        if self._c5_print_stop_wrapped:
+            return
+        if not hasattr(self.gcode, "register_command"):
+            return
+
+        prev_desc = None
+        if hasattr(self.gcode, "gcode_help") and isinstance(
+            self.gcode.gcode_help, dict
+        ):
+            prev_desc = self.gcode.gcode_help.get("C5_PRINT_STOP")
+
+        prev_cmd = self.gcode.register_command("C5_PRINT_STOP", None)
+        if prev_cmd is None:
+            return
+
+        def _wrapped_c5_print_stop(gcmd: Any) -> Any:
+            try:
+                try:
+                    self._stop_dryer_safe()
+                except Exception as exc:
+                    logging.exception(
+                        "QidiBox %s: error stopping dryer during C5_PRINT_STOP: %s",
+                        self.name,
+                        exc,
+                    )
+                if self._is_mcu_online():
+                    for lane in self._iter_unit_lanes():
+                        try:
+                            lane.unsync_to_extruder(
+                                update_current=False, gcmd=gcmd
+                            )
+                        except Exception as exc:
+                            logging.debug(
+                                "QidiBox %s: unsync error during C5_PRINT_STOP on %s: %s",
+                                self.name,
+                                getattr(lane, "name", "?"),
+                                exc,
+                            )
+                        try:
+                            lane.do_enable(False)
+                        except Exception as exc:
+                            logging.debug(
+                                "QidiBox %s: disable error during C5_PRINT_STOP on %s: %s",
+                                self.name,
+                                getattr(lane, "name", "?"),
+                                exc,
+                            )
+            except Exception as exc:
+                logging.exception(
+                    "QidiBox %s: unexpected error in C5_PRINT_STOP wrapper: %s",
+                    self.name,
+                    exc,
+                )
+            return prev_cmd(gcmd)
+
+        self.gcode.register_command(
+            "C5_PRINT_STOP", _wrapped_c5_print_stop, desc=prev_desc
+        )
+        self._c5_print_stop_wrapped = True
 
     # ------------------------------------------------------------------
     # Safe motor & failure helpers

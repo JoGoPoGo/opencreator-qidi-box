@@ -1,8 +1,8 @@
-"""Offline unit tests for the OpenCreator `qidi-box` plugin (WP2).
+"""Offline unit tests for the OpenCreator `qidi-box` plugin (WP2 + WP3).
 
 Runs completely without a live printer or Klipper C-extensions by providing
-lightweight mocks mirroring Kalico's `afcUnit`, `AFCLane`, `MCU`, and
-`ConfigWrapper` interfaces.
+lightweight mocks mirroring Kalico's `afcUnit`, `AFCLane`, `MCU`, `GCodeDispatch`,
+`PrinterHeaters` (`ProfileManager`), `bus.MCU_I2C_from_config`, and `ConfigWrapper`.
 """
 
 from __future__ import annotations
@@ -21,6 +21,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = PLUGIN_ROOT.parents[1]
 QIDI_BOX_CFG = PLUGIN_ROOT / "config" / "qidi_box.cfg"
 AFC_QIDI_BOX_PY = PLUGIN_ROOT / "klippy" / "afc_qidi_box.py"
+QIDI_AHT20_PY = PLUGIN_ROOT / "klippy" / "qidi_aht20.py"
 OC_PLUGIN_PY = (
     WORKSPACE_ROOT
     / "target"
@@ -176,8 +177,94 @@ def _load_module_from_path(name: str, path: Path) -> types.ModuleType:
     return module
 
 
-def _load_afc_qidi_box_module() -> types.ModuleType:
-    """Import `klippy/afc_qidi_box.py` with minimal Kalico stub modules."""
+def _install_fake_bus_module(
+    klippy_pkg: types.ModuleType, extras_pkg: types.ModuleType
+) -> types.ModuleType:
+    """Install a lightweight stub for `klippy.extras.bus` / `extras.bus`."""
+    bus_mod = types.ModuleType("klippy.extras.bus")
+
+    class FakeMCUI2C:
+        def __init__(
+            self,
+            mcu: Any,
+            bus_name: Optional[str],
+            addr: int,
+            speed: int,
+            sw_pins: Optional[Tuple[str, str]] = None,
+        ) -> None:
+            self.mcu = mcu
+            self.bus = bus_name
+            self.addr = addr
+            self.speed = speed
+            self.sw_pins = sw_pins
+            self.writes: List[List[int]] = []
+            self.read_queue: List[Optional[bytes]] = []
+
+        def get_mcu(self) -> Any:
+            return self.mcu
+
+        def i2c_write(self, data: List[int]) -> None:
+            if getattr(self.mcu, "non_critical_disconnected", False):
+                raise RuntimeError("I2C write on disconnected non-critical MCU")
+            self.writes.append(list(data))
+
+        def i2c_read(
+            self, write: List[int], read_len: int
+        ) -> Optional[Dict[str, bytes]]:
+            if getattr(self.mcu, "non_critical_disconnected", False):
+                raise RuntimeError("I2C read on disconnected non-critical MCU")
+            if not self.read_queue:
+                return {"response": bytes([0x00] * read_len)}
+            nxt = self.read_queue.pop(0)
+            if nxt is None:
+                return None
+            return {"response": bytes(nxt)}
+
+    def MCU_I2C_from_config(
+        config: Any,
+        default_addr: Optional[int] = None,
+        default_speed: int = 100000,
+    ) -> FakeMCUI2C:
+        printer = config.get_printer()
+        mcu_name = config.get("i2c_mcu", "mcu")
+        mcu_obj = (
+            printer.lookup_object(f"mcu {mcu_name}", None)
+            or printer.lookup_object(mcu_name, None)
+            or printer.mcu
+        )
+        speed = config.getint("i2c_speed", default_speed, minval=100000)
+        if default_addr is None:
+            addr = config.getint("i2c_address", minval=0, maxval=127)
+        else:
+            addr = config.getint(
+                "i2c_address", default_addr, minval=0, maxval=127
+            )
+        scl = config.get("i2c_software_scl_pin", None)
+        if scl is not None:
+            sda = config.get("i2c_software_sda_pin", None)
+            sw_pins: Optional[Tuple[str, str]] = (str(scl), str(sda))
+            bus_name = None
+        else:
+            sw_pins = None
+            bus_name = config.get("i2c_bus", None)
+        i2c = FakeMCUI2C(mcu_obj, bus_name, addr, speed, sw_pins)
+        printer.last_i2c = i2c
+        return i2c
+
+    bus_mod.MCU_I2C_from_config = MCU_I2C_from_config
+    klippy_extras_pkg = types.ModuleType("klippy.extras")
+    klippy_extras_pkg.bus = bus_mod
+    klippy_pkg.extras = klippy_extras_pkg
+    extras_pkg.bus = bus_mod
+
+    sys.modules["klippy.extras"] = klippy_extras_pkg
+    sys.modules["klippy.extras.bus"] = bus_mod
+    sys.modules["extras.bus"] = bus_mod
+    return bus_mod
+
+
+def _load_plugin_modules() -> Tuple[types.ModuleType, types.ModuleType]:
+    """Import `klippy/afc_qidi_box.py` and `klippy/qidi_aht20.py` with Kalico stubs."""
     klippy_pkg = types.ModuleType("klippy")
     klippy_cfg = types.ModuleType("klippy.configfile")
     klippy_cfg.error = FakeConfigError
@@ -200,11 +287,14 @@ def _load_afc_qidi_box_module() -> types.ModuleType:
     sys.modules["extras"] = extras_pkg
     sys.modules["extras.AFC_unit"] = afc_unit_mod
     sys.modules["extras.AFC_lane"] = afc_lane_mod
+    _install_fake_bus_module(klippy_pkg, extras_pkg)
 
-    return _load_module_from_path("afc_qidi_box_under_test", AFC_QIDI_BOX_PY)
+    afc_mod = _load_module_from_path("afc_qidi_box_under_test", AFC_QIDI_BOX_PY)
+    aht_mod = _load_module_from_path("qidi_aht20_under_test", QIDI_AHT20_PY)
+    return afc_mod, aht_mod
 
 
-AFC_QIDI_BOX = _load_afc_qidi_box_module()
+AFC_QIDI_BOX, QIDI_AHT20 = _load_plugin_modules()
 OC_PLUGIN = _load_module_from_path("oc_plugin_under_test", OC_PLUGIN_PY)
 
 
@@ -233,12 +323,435 @@ class FakeLogger:
         self.messages.append(("raw", msg))
 
 
+class FakeReactorTimer:
+    def __init__(self, callback: Any, waketime: float) -> None:
+        self.callback = callback
+        self.waketime = waketime
+        self.timer_is_running = False
+
+
 class FakeReactor:
+    NOW = 0.0
+    NEVER = 9999999999999999.0
+
     def __init__(self, start_time: float = 10.0) -> None:
         self.now = start_time
+        self.timers: List[FakeReactorTimer] = []
+        self.pending_callbacks: List[Tuple[float, Any]] = []
 
     def monotonic(self) -> float:
         return self.now
+
+    def pause(self, waketime: float) -> float:
+        if waketime > self.now:
+            self.now = waketime
+        return self.now
+
+    def register_timer(
+        self, callback: Any, waketime: float = NEVER
+    ) -> FakeReactorTimer:
+        timer = FakeReactorTimer(callback, waketime)
+        self.timers.append(timer)
+        return timer
+
+    def update_timer(self, timer: FakeReactorTimer, waketime: float) -> None:
+        if timer.timer_is_running:
+            return
+        timer.waketime = waketime
+
+    def unregister_timer(self, timer: FakeReactorTimer) -> None:
+        timer.waketime = self.NEVER
+        if timer in self.timers:
+            self.timers.remove(timer)
+
+    def register_callback(self, callback: Any, waketime: float = NOW) -> None:
+        due = self.now if waketime <= self.NOW else waketime
+        self.pending_callbacks.append((due, callback))
+
+    def advance_to(self, target_time: float) -> None:
+        """Deterministically run due reactor timers and one-shot callbacks up to `target_time`."""
+        safety = 0
+        while safety < 1000:
+            safety += 1
+            next_due = self.NEVER
+            next_kind = ""
+            next_item: Any = None
+
+            for due, cb in self.pending_callbacks:
+                if due < next_due:
+                    next_due = due
+                    next_kind = "cb"
+                    next_item = (due, cb)
+
+            for timer in list(self.timers):
+                if timer.waketime < next_due:
+                    next_due = timer.waketime
+                    next_kind = "timer"
+                    next_item = timer
+
+            if next_due > target_time or next_due >= self.NEVER:
+                break
+
+            if next_due > self.now:
+                self.now = next_due
+
+            if next_kind == "cb":
+                self.pending_callbacks.remove(next_item)
+                next_item[1](self.now)
+            elif next_kind == "timer":
+                t: FakeReactorTimer = next_item
+                t.waketime = self.NEVER
+                t.timer_is_running = True
+                try:
+                    new_wake = t.callback(self.now)
+                finally:
+                    t.timer_is_running = False
+                t.waketime = self.NEVER if new_wake is None else float(new_wake)
+
+        if target_time > self.now:
+            self.now = target_time
+
+
+class FakeCommandError(Exception):
+    pass
+
+
+class FakeGCodeMutex:
+    def __init__(self) -> None:
+        self.is_locked = False
+
+    def test(self) -> bool:
+        return self.is_locked
+
+    def __enter__(self) -> FakeGCodeMutex:
+        self.is_locked = True
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.is_locked = False
+
+
+class FakeGCodeCommand:
+    error = FakeCommandError
+    _sentinel = object()
+
+    def __init__(
+        self,
+        gcode: FakeGCode,
+        command: str,
+        commandline: str,
+        params: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        self._gcode = gcode
+        self._command = command
+        self._commandline = commandline
+        self._params = {
+            str(k).upper(): str(v) for k, v in (params or {}).items()
+        }
+        self.responses: List[str] = []
+
+    def get_commandline(self) -> str:
+        return self._commandline
+
+    def respond_info(self, msg: str, log: bool = True) -> None:
+        self.responses.append(msg)
+        self._gcode.responses.append(msg)
+
+    def get(
+        self,
+        name: str,
+        default: Any = _sentinel,
+        parser: Any = str,
+        minval: Any = None,
+        maxval: Any = None,
+        above: Any = None,
+        below: Any = None,
+    ) -> Any:
+        raw = self._params.get(name.upper(), None)
+        if raw is None:
+            if default is self._sentinel:
+                raise self.error(f"Missing parameter {name}")
+            return default
+        try:
+            val = parser(raw)
+        except Exception as exc:
+            raise self.error(f"Unable to parse {name}={raw!r}: {exc}")
+        if minval is not None and val < minval:
+            raise self.error(f"{name} < {minval}")
+        if maxval is not None and val > maxval:
+            raise self.error(f"{name} > {maxval}")
+        if above is not None and val <= above:
+            raise self.error(f"{name} <= {above}")
+        if below is not None and val >= below:
+            raise self.error(f"{name} >= {below}")
+        return val
+
+    def get_int(
+        self,
+        name: str,
+        default: Any = _sentinel,
+        minval: Optional[int] = None,
+        maxval: Optional[int] = None,
+    ) -> Any:
+        return self.get(
+            name, default, parser=int, minval=minval, maxval=maxval
+        )
+
+    def get_float(
+        self,
+        name: str,
+        default: Any = _sentinel,
+        minval: Optional[float] = None,
+        maxval: Optional[float] = None,
+        above: Optional[float] = None,
+        below: Optional[float] = None,
+    ) -> Any:
+        return self.get(
+            name,
+            default,
+            parser=float,
+            minval=minval,
+            maxval=maxval,
+            above=above,
+            below=below,
+        )
+
+
+class FakeGCode:
+    error = FakeCommandError
+
+    def __init__(self) -> None:
+        self.mutex = FakeGCodeMutex()
+        self.ready_gcode_handlers: Dict[str, Any] = {}
+        self.gcode_help: Dict[str, str] = {}
+        self.mux_commands: Dict[str, Tuple[str, Dict[str, Any]]] = {}
+        self.responses: List[str] = []
+
+    def get_mutex(self) -> FakeGCodeMutex:
+        return self.mutex
+
+    def respond_info(self, msg: str, log: bool = True) -> None:
+        self.responses.append(msg)
+
+    def register_command(
+        self,
+        cmd: str,
+        func: Any,
+        when_not_ready: bool = False,
+        desc: Optional[str] = None,
+        lockfree: bool = False,
+    ) -> Any:
+        if func is None:
+            old = self.ready_gcode_handlers.pop(cmd, None)
+            return old
+        if cmd in self.ready_gcode_handlers:
+            raise FakeConfigError(f"Command {cmd} already registered")
+        self.ready_gcode_handlers[cmd] = func
+        if desc is not None:
+            self.gcode_help[cmd] = desc
+        return None
+
+    def register_mux_command(
+        self,
+        cmd: str,
+        key: str,
+        value: str,
+        func: Any,
+        desc: Optional[str] = None,
+    ) -> None:
+        prev = self.mux_commands.get(cmd)
+        if prev is None:
+
+            def _mux_dispatch(gcmd: FakeGCodeCommand) -> Any:
+                mux_key, values = self.mux_commands[cmd]
+                key_val = gcmd.get(mux_key)
+                if key_val not in values:
+                    raise gcmd.error(
+                        f"Value {key_val!r} not valid for {cmd} {mux_key}"
+                    )
+                return values[key_val](gcmd)
+
+            self.register_command(cmd, _mux_dispatch, desc=desc)
+            self.mux_commands[cmd] = prev = (key, {})
+        prev_key, prev_values = prev
+        if prev_key != key:
+            raise FakeConfigError(f"Conflicting mux key for {cmd}")
+        if value in prev_values:
+            raise FakeConfigError(f"Duplicate mux value {value} for {cmd}")
+        prev_values[value] = func
+
+    def create_gcode_command(
+        self,
+        command: str,
+        commandline: str,
+        params: Dict[str, Any],
+    ) -> FakeGCodeCommand:
+        return FakeGCodeCommand(self, command, commandline, params)
+
+    def run_cmd(
+        self, cmd: str, params: Optional[Dict[str, Any]] = None
+    ) -> FakeGCodeCommand:
+        if cmd not in self.ready_gcode_handlers:
+            raise FakeCommandError(f"Unknown command {cmd}")
+        cmdline = cmd
+        if params:
+            cmdline += " " + " ".join(f"{k}={v}" for k, v in params.items())
+        gcmd = self.create_gcode_command(cmd, cmdline, params or {})
+        self.ready_gcode_handlers[cmd](gcmd)
+        return gcmd
+
+
+class FakeTempSensor:
+    def __init__(
+        self, temperature: Any = 25.0, humidity: Optional[float] = None
+    ) -> None:
+        self.temperature = temperature
+        self.humidity = humidity
+
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        st: Dict[str, Any] = {"temperature": self.temperature}
+        if self.humidity is not None:
+            st["humidity"] = self.humidity
+        return st
+
+
+class FakeControl:
+    def __init__(self, profile: Dict[str, Any], load_clean: bool = False) -> None:
+        self._profile = dict(profile)
+        self.load_clean = load_clean
+
+    def get_profile(self) -> Dict[str, Any]:
+        return self._profile
+
+
+class FakeProfileManager:
+    """Mirrors `target/kalico/klippy/extras/heaters.py::Heater.ProfileManager`."""
+
+    def __init__(
+        self,
+        outer_instance: FakeHeater,
+        extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
+        self.outer_instance = outer_instance
+        self.profiles: Dict[str, Dict[str, Any]] = {
+            "default": {
+                "name": "default",
+                "control": "pid",
+                "pid_kp": 63.418,
+                "pid_ki": 1.342,
+                "pid_kd": 749.125,
+            }
+        }
+        if extra_profiles:
+            for name, prof in extra_profiles.items():
+                entry = dict(prof)
+                entry["name"] = name
+                self.profiles[name] = entry
+        self.load_calls: List[Tuple[str, str]] = []
+
+    def load_profile(
+        self, profile_name: str, gcmd: FakeGCodeCommand, verbose: Any
+    ) -> None:
+        verb = gcmd.get("VERBOSE", "low").lower()
+        load_clean = gcmd.get_int("LOAD_CLEAN", 0, minval=0, maxval=1)
+        keep_target = gcmd.get_int("KEEP_TARGET", 0, minval=0, maxval=1)
+        self.load_calls.append((profile_name, verb))
+        if (
+            profile_name
+            == self.outer_instance.get_control().get_profile()["name"]
+            and not load_clean
+        ):
+            return
+        profile = self.profiles.get(profile_name, None)
+        if profile is None:
+            default_name = gcmd.get("DEFAULT", None)
+            if default_name is None or default_name not in self.profiles:
+                raise self.outer_instance.gcode.error(
+                    f"pid_profile: Unknown profile [{profile_name}]"
+                )
+            profile = self.profiles[default_name]
+        control = self.outer_instance.lookup_control(profile, bool(load_clean))
+        self.outer_instance.set_control(control, bool(keep_target))
+
+
+class FakeHeater:
+    def __init__(
+        self,
+        short_name: str,
+        gcode: FakeGCode,
+        extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+    ) -> None:
+        self.short_name = short_name
+        self.name = f"heater_generic {short_name}"
+        self.gcode = gcode
+        self.target_temp: float = 0.0
+        self.min_temp: float = 5.0
+        self.max_temp: float = 70.0
+        self.pmgr = FakeProfileManager(self, extra_profiles=extra_profiles)
+        self.control = FakeControl(self.pmgr.profiles["default"], True)
+        self.set_temp_history: List[float] = []
+
+    def lookup_control(
+        self, profile: Dict[str, Any], load_clean: bool = False
+    ) -> FakeControl:
+        return FakeControl(profile, load_clean)
+
+    def set_control(
+        self, control: FakeControl, keep_target: bool = True
+    ) -> FakeControl:
+        old = self.control
+        self.control = control
+        if not keep_target:
+            self.target_temp = 0.0
+        return old
+
+    def get_control(self) -> FakeControl:
+        return self.control
+
+    def set_temp(self, degrees: float) -> None:
+        if degrees and (degrees < self.min_temp or degrees > self.max_temp):
+            raise FakeCommandError(
+                f"Requested temperature ({degrees}) out of range"
+            )
+        self.target_temp = float(degrees)
+        self.set_temp_history.append(float(degrees))
+
+    def get_status(self, eventtime: Optional[float] = None) -> Dict[str, Any]:
+        return {
+            "temperature": 25.0,
+            "target": self.target_temp,
+            "power": 0.0,
+            "pid_profile": self.get_control().get_profile()["name"],
+        }
+
+
+class FakePrinterHeaters:
+    def __init__(self) -> None:
+        self.heaters: Dict[str, FakeHeater] = {}
+        self.sensor_factories: Dict[str, Any] = {}
+        self.set_temperature_calls: List[Tuple[str, float, bool]] = []
+
+    def add_sensor_factory(self, sensor_type: str, factory: Any) -> None:
+        self.sensor_factories[sensor_type] = factory
+
+    def register_heater(self, heater: FakeHeater) -> None:
+        self.heaters[heater.short_name] = heater
+
+    def lookup_heater(self, heater_name: str) -> FakeHeater:
+        short = (
+            heater_name.split(" ", 1)[1]
+            if " " in heater_name
+            else heater_name
+        )
+        if short not in self.heaters:
+            raise FakeConfigError(f"Unknown heater '{heater_name}'")
+        return self.heaters[short]
+
+    def set_temperature(
+        self, heater: FakeHeater, temp: float, wait: bool = False
+    ) -> None:
+        self.set_temperature_calls.append((heater.short_name, float(temp), wait))
+        heater.set_temp(temp)
 
 
 class FakeMCU:
@@ -514,17 +1027,32 @@ class FakePrinter:
         self.mcu = mcu if mcu is not None else FakeMCU("QidiBox_1")
         self.pins = FakePrinterPins(self.mcu)
         self.afc = FakeAFC(in_print=in_print)
-        self.gcode = types.SimpleNamespace()
+        self.gcode = FakeGCode()
+        self.heaters = FakePrinterHeaters()
         self.event_handlers: Dict[str, List[Any]] = {}
+        self.shutdown_messages: List[str] = []
+        self.last_i2c: Any = None
         self.objects: Dict[str, Any] = {
             "pins": self.pins,
             "AFC": self.afc,
             "gcode": self.gcode,
+            "heaters": self.heaters,
             f"mcu {self.mcu.get_name()}": self.mcu,
         }
 
     def get_reactor(self) -> FakeReactor:
         return self.reactor
+
+    def is_shutdown(self) -> bool:
+        return bool(self.shutdown_messages)
+
+    def invoke_shutdown(self, msg: str) -> None:
+        self.shutdown_messages.append(msg)
+
+    def add_object(self, name: str, obj: Any) -> None:
+        if name in self.objects:
+            raise FakeConfigError(f"Printer object '{name}' already exists")
+        self.objects[name] = obj
 
     def register_event_handler(self, event: str, callback: Any) -> None:
         self.event_handlers.setdefault(event, []).append(callback)
@@ -966,6 +1494,434 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
             )
         )
         self.assertEqual(offline_lane.prep_done_calls, 1)
+
+
+def _setup_dryer_environment(
+    printer: FakePrinter,
+    ntc_a_temp: Any = 26.0,
+    ntc_b_temp: Any = 27.0,
+    humidity: float = 42.5,
+    extra_profiles: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> FakeHeater:
+    """Register dryer heater, dual NTC protection sensors, and humidity sensor on `printer`."""
+    heater = FakeHeater(
+        "QidiBox_1_dryer", printer.gcode, extra_profiles=extra_profiles
+    )
+    printer.heaters.register_heater(heater)
+    printer.objects["heater_generic QidiBox_1_dryer"] = heater
+    if ntc_a_temp is not None:
+        printer.objects["temperature_sensor QidiBox_1_heater_a"] = (
+            FakeTempSensor(temperature=ntc_a_temp)
+        )
+    if ntc_b_temp is not None:
+        printer.objects["temperature_sensor QidiBox_1_heater_b"] = (
+            FakeTempSensor(temperature=ntc_b_temp)
+        )
+    printer.objects["aht10 QidiBox_1_dryer_air"] = FakeTempSensor(
+        temperature=25.5, humidity=humidity
+    )
+    return heater
+
+
+def _build_aht20_frame(
+    temp_c: float,
+    humidity_pct: float,
+    busy: bool = False,
+    calibrated: bool = True,
+    corrupt_crc: bool = False,
+) -> bytes:
+    """Encode a 7-byte AHT20 response frame with authentic CRC-8 (0x31 / init 0xFF)."""
+    status = 0x00
+    if busy:
+        status |= 0x80
+    if calibrated:
+        status |= 0x08
+
+    hum_raw = int(round((humidity_pct / 100.0) * 1048576.0))
+    hum_raw = max(0, min(0xFFFFF, hum_raw))
+
+    temp_raw = int(round(((temp_c + 50.0) / 200.0) * 1048576.0))
+    temp_raw = max(0, min(0xFFFFF, temp_raw))
+
+    b1 = (hum_raw >> 12) & 0xFF
+    b2 = (hum_raw >> 4) & 0xFF
+    b3 = ((hum_raw & 0x0F) << 4) | ((temp_raw >> 16) & 0x0F)
+    b4 = (temp_raw >> 8) & 0xFF
+    b5 = temp_raw & 0xFF
+
+    payload = [status, b1, b2, b3, b4, b5]
+    crc = QIDI_AHT20.QidiAHT20F.calc_crc8(payload, 6)
+    if corrupt_crc:
+        crc ^= 0xFF
+    return bytes(payload + [crc])
+
+
+class TestQidiBoxPluginWP3(unittest.TestCase):
+    """Offline tests covering dryer G-codes, spool rotation, PID autoload, C5_PRINT_STOP, and AHT20_F."""
+
+    def test_a1_dryer_valid_start_status_stop_and_timeout(self) -> None:
+        unit, printer, _ = _make_unit()
+        heater = _setup_dryer_environment(printer, humidity=38.4)
+
+        # Start dryer at 55 C for 10 minutes
+        printer.gcode.run_cmd(
+            "AFC_QIDIBOX_DRY",
+            {"UNIT": "QidiBox_1", "TEMP": "55", "DURATION": "10", "ROTATE": "0"},
+        )
+        self.assertEqual(heater.target_temp, 55.0)
+
+        st = unit.get_status(printer.reactor.monotonic())
+        self.assertTrue(st["dryer_active"])
+        self.assertEqual(st["dryer_target_temp"], 55.0)
+        self.assertEqual(st["dryer_remaining_min"], 10.0)
+        self.assertFalse(st["dryer_rotate_active"])
+        self.assertEqual(st["humidity"], 38.4)
+
+        # Advance 4 minutes -> still active with 6.0 min remaining
+        start_ts = printer.reactor.monotonic()
+        printer.reactor.advance_to(start_ts + 240.0)
+        self.assertEqual(heater.target_temp, 55.0)
+        self.assertEqual(
+            unit.get_status(printer.reactor.monotonic())["dryer_remaining_min"],
+            6.0,
+        )
+
+        # Advance past 10 minutes -> reactor timer automatically shuts off heater to 0.0 C
+        printer.reactor.advance_to(start_ts + 601.0)
+        self.assertEqual(heater.target_temp, 0.0)
+        st_after = unit.get_status(printer.reactor.monotonic())
+        self.assertFalse(st_after["dryer_active"])
+        self.assertEqual(st_after["dryer_target_temp"], 0.0)
+        self.assertEqual(st_after["dryer_remaining_min"], 0.0)
+
+        # Restart and explicitly stop via AFC_QIDIBOX_DRY_STOP + MCU disconnect
+        printer.gcode.run_cmd(
+            "AFC_QIDIBOX_DRY",
+            {"UNIT": "QidiBox_1", "TEMP": "50", "DURATION": "60", "ROTATE": "1"},
+        )
+        self.assertTrue(unit.get_status()["dryer_rotate_active"])
+        printer.gcode.run_cmd("AFC_QIDIBOX_DRY_STOP", {"UNIT": "QidiBox_1"})
+        self.assertEqual(heater.target_temp, 0.0)
+        self.assertFalse(unit.get_status()["dryer_active"])
+        self.assertFalse(unit.get_status()["dryer_rotate_active"])
+
+        # Non-critical MCU disconnect and klippy:shutdown must also stop active dryer
+        printer.gcode.run_cmd(
+            "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "45", "DURATION": "30"}
+        )
+        self.assertEqual(heater.target_temp, 45.0)
+        unit._handle_mcu_disconnect()
+        self.assertEqual(heater.target_temp, 0.0)
+        self.assertFalse(unit.get_status()["dryer_active"])
+
+    def test_a2_dryer_rejects_overtemp_offline_mcu_and_implausible_ntc(self) -> None:
+        unit, printer, _ = _make_unit()
+        heater = _setup_dryer_environment(printer)
+
+        # 1. Reject TEMP > 65 C (hard limit) and TEMP < 20 C
+        with self.assertRaises(FakeCommandError):
+            printer.gcode.run_cmd(
+                "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "66"}
+            )
+        self.assertEqual(heater.target_temp, 0.0)
+        self.assertFalse(unit.get_status()["dryer_active"])
+
+        with self.assertRaises(FakeCommandError):
+            printer.gcode.run_cmd(
+                "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "19.5"}
+            )
+        self.assertEqual(heater.target_temp, 0.0)
+
+        # 2. Reject when Qidi Box MCU is offline
+        printer.mcu.non_critical_disconnected = True
+        with self.assertRaises(FakeCommandError):
+            printer.gcode.run_cmd(
+                "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "50"}
+            )
+        self.assertEqual(heater.target_temp, 0.0)
+        printer.mcu.non_critical_disconnected = False
+
+        # 3. Reject when NTC sensor < 5.0 C (open/short thermistor), > 125.0 C, or missing
+        printer.objects["temperature_sensor QidiBox_1_heater_a"].temperature = 4.9
+        with self.assertRaises(FakeCommandError):
+            printer.gcode.run_cmd(
+                "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "50"}
+            )
+        self.assertEqual(heater.target_temp, 0.0)
+
+        printer.objects["temperature_sensor QidiBox_1_heater_a"].temperature = 25.0
+        printer.objects["temperature_sensor QidiBox_1_heater_b"].temperature = 125.5
+        with self.assertRaises(FakeCommandError):
+            printer.gcode.run_cmd(
+                "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "50"}
+            )
+        self.assertEqual(heater.target_temp, 0.0)
+
+        # Missing NTC sensor while heater was active forces target back to 0.0 C
+        printer.objects["temperature_sensor QidiBox_1_heater_b"].temperature = 28.0
+        printer.gcode.run_cmd(
+            "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "50"}
+        )
+        self.assertEqual(heater.target_temp, 50.0)
+        del printer.objects["temperature_sensor QidiBox_1_heater_b"]
+        with self.assertRaises(FakeCommandError):
+            printer.gcode.run_cmd(
+                "AFC_QIDIBOX_DRY", {"UNIT": "QidiBox_1", "TEMP": "55"}
+            )
+        self.assertEqual(heater.target_temp, 0.0)
+        self.assertFalse(unit.get_status()["dryer_active"])
+
+    def test_b_spool_rotation_rotates_only_free_lanes_and_skips_during_print(
+        self,
+    ) -> None:
+        unit, printer, _ = _make_unit(
+            overrides={
+                "dry_rotate_interval": "60",
+                "dry_rotate_length": "40",
+                "dry_rotate_speed": "35",
+            }
+        )
+        _setup_dryer_environment(printer)
+
+        # lane1: completely free/unloaded (prep=False, raw_load=False, tool_loaded=False)
+        lane1 = FakeLane(name="lane1", unit="QidiBox_1", index=1)
+        lane1.prep_state = False
+        lane1.raw_load_state = False
+        lane1.tool_loaded = False
+
+        # lane2: spool staged at prep sensor -> MUST NOT rotate
+        lane2 = FakeLane(name="lane2", unit="QidiBox_1", index=2)
+        lane2.prep_state = True
+        lane2.raw_load_state = False
+        lane2.tool_loaded = False
+
+        # lane3: loaded at C5 filament sensor -> MUST NOT rotate
+        lane3 = FakeLane(name="lane3", unit="QidiBox_1", index=3)
+        lane3.prep_state = False
+        lane3.raw_load_state = True
+        lane3.tool_loaded = False
+
+        # lane4: loaded in toolhead -> MUST NOT rotate
+        lane4 = FakeLane(name="lane4", unit="QidiBox_1", index=4)
+        lane4.prep_state = False
+        lane4.raw_load_state = False
+        lane4.tool_loaded = True
+
+        for ln in (lane1, lane2, lane3, lane4):
+            unit.lanes[ln.name] = ln
+            printer.objects[f"AFC_stepper {ln.name}"] = ln
+
+        start_ts = printer.reactor.monotonic()
+        printer.gcode.run_cmd(
+            "AFC_QIDIBOX_DRY",
+            {"UNIT": "QidiBox_1", "TEMP": "50", "DURATION": "30", "ROTATE": "1"},
+        )
+
+        # Tick 1 at +60s (idle): only lane1 rotates (-40 mm @ 35 mm/s) and immediately disables motor
+        printer.reactor.advance_to(start_ts + 61.0)
+        self.assertEqual(lane1.move_calls, [(-40.0, 35.0, 400.0)])
+        self.assertEqual(lane1.enable_calls, [False])
+        self.assertEqual(lane2.move_calls, [])
+        self.assertEqual(lane3.move_calls, [])
+        self.assertEqual(lane4.move_calls, [])
+
+        # Tick 2 at +120s while `afc.function.in_print() == True`: tick MUST be skipped
+        printer.afc.function._in_print = True
+        printer.reactor.advance_to(start_ts + 121.0)
+        self.assertEqual(len(lane1.move_calls), 1)
+
+        # Tick 3 at +180s while `print_stats.state == "printing"`: tick MUST also be skipped
+        printer.afc.function._in_print = False
+        printer.objects["print_stats"] = types.SimpleNamespace(state="printing")
+        printer.reactor.advance_to(start_ts + 181.0)
+        self.assertEqual(len(lane1.move_calls), 1)
+
+        # Tick 4 at +240s after print finishes (`standby`): lane1 rotates again
+        printer.objects["print_stats"].state = "standby"
+        printer.reactor.advance_to(start_ts + 241.0)
+        self.assertEqual(len(lane1.move_calls), 2)
+        self.assertEqual(lane1.enable_calls, [False, False])
+
+    def test_c_pid_profile_calibrated_autoload_on_ready(self) -> None:
+        # Case 1: 'calibrated' profile exists in ProfileManager -> activated automatically
+        unit_with_prof, printer_with, _ = _make_unit()
+        heater_with = _setup_dryer_environment(
+            printer_with,
+            extra_profiles={
+                "calibrated": {
+                    "control": "pid",
+                    "pid_target": 55.0,
+                    "pid_tolerance": 0.02,
+                    "pid_kp": 48.100,
+                    "pid_ki": 0.980,
+                    "pid_kd": 590.250,
+                }
+            },
+        )
+        self.assertEqual(heater_with.get_status()["pid_profile"], "default")
+        printer_with.send_event("klippy:ready")
+        self.assertEqual(heater_with.get_status()["pid_profile"], "calibrated")
+        self.assertEqual(len(heater_with.pmgr.load_calls), 1)
+        self.assertEqual(heater_with.pmgr.load_calls[0][0], "calibrated")
+        self.assertTrue(
+            any(
+                level == "info" and "calibrated" in msg
+                for level, msg in printer_with.afc.logger.messages
+            )
+        )
+
+        # Case 2: 'calibrated' profile does NOT exist -> fallback 'default' remains untouched
+        unit_no_prof, printer_no, _ = _make_unit()
+        heater_no = _setup_dryer_environment(printer_no, extra_profiles=None)
+        printer_no.send_event("klippy:ready")
+        self.assertEqual(heater_no.get_status()["pid_profile"], "default")
+        self.assertEqual(heater_no.pmgr.load_calls, [])
+
+    def test_d_c5_print_stop_wrapper_stops_box_and_always_calls_prev_cmd(
+        self,
+    ) -> None:
+        unit, printer, _ = _make_unit()
+        heater = _setup_dryer_environment(printer)
+
+        lane1 = FakeLane(name="lane1", unit="QidiBox_1", index=1)
+        lane2 = FakeLane(name="lane2", unit="QidiBox_1", index=2)
+        unit.lanes = {"lane1": lane1, "lane2": lane2}
+
+        prev_calls: List[Any] = []
+
+        def _orig_c5_print_stop(gcmd: Any) -> str:
+            prev_calls.append(gcmd)
+            return "c5_stopped"
+
+        printer.gcode.register_command(
+            "C5_PRINT_STOP", _orig_c5_print_stop, desc="Core Creator 5 stop"
+        )
+
+        # Trigger klippy:ready twice to verify idempotent wrapping
+        printer.send_event("klippy:ready")
+        printer.send_event("klippy:ready")
+
+        # Start dryer, then trigger C5_PRINT_STOP
+        printer.gcode.run_cmd(
+            "AFC_QIDIBOX_DRY",
+            {"UNIT": "QidiBox_1", "TEMP": "55", "DURATION": "60", "ROTATE": "1"},
+        )
+        self.assertEqual(heater.target_temp, 55.0)
+
+        printer.gcode.run_cmd("C5_PRINT_STOP")
+        self.assertEqual(len(prev_calls), 1)
+        self.assertEqual(heater.target_temp, 0.0)
+        self.assertFalse(unit.get_status()["dryer_active"])
+        self.assertEqual(lane1.unsync_calls, [False])
+        self.assertEqual(lane1.enable_calls, [False])
+        self.assertEqual(lane2.unsync_calls, [False])
+        self.assertEqual(lane2.enable_calls, [False])
+
+        # Fault injection: internal box errors MUST NEVER block prev_cmd(gcmd)!
+        def _exploding_stop() -> None:
+            raise RuntimeError("simulated dryer stop crash")
+
+        def _exploding_unsync(*args: Any, **kwargs: Any) -> None:
+            raise RuntimeError("simulated unsync crash")
+
+        unit._stop_dryer_safe = _exploding_stop
+        lane1.unsync_to_extruder = _exploding_unsync  # type: ignore[method-assign]
+
+        with self.assertLogs(level="ERROR") as err_logs:
+            printer.gcode.run_cmd("C5_PRINT_STOP")
+        self.assertTrue(
+            any("simulated dryer stop crash" in line for line in err_logs.output)
+        )
+        self.assertEqual(len(prev_calls), 2)
+        # Even though _stop_dryer_safe and lane1.unsync_to_extruder raised,
+        # lane1.do_enable(False) and lane2 cleanup STILL ran before prev_cmd!
+        self.assertEqual(lane1.enable_calls, [False, False])
+        self.assertEqual(lane2.unsync_calls, [False, False])
+        self.assertEqual(lane2.enable_calls, [False, False])
+
+    def test_e_qidi_aht20_factory_crc8_validation_and_non_critical_reconnect(
+        self,
+    ) -> None:
+        # Start with offline non-critical MCU to test deferred init + reconnect
+        printer = FakePrinter(mcu=FakeMCU("QidiBox_1", disconnected=True))
+
+        # 1. Load [qidi_aht20] -> registers 'AHT20_F' factory on heaters
+        mod_cfg = FakeConfigWrapper(printer, "qidi_aht20", {})
+        QIDI_AHT20.load_config(mod_cfg)
+        self.assertIn("AHT20_F", printer.heaters.sensor_factories)
+        factory = printer.heaters.sensor_factories["AHT20_F"]
+
+        # 2. Instantiate sensor with software I2C pins & report_time=5
+        sensor_cfg = FakeConfigWrapper(
+            printer,
+            "temperature_sensor QidiBox_1_dryer_air",
+            {
+                "sensor_type": "AHT20_F",
+                "i2c_mcu": "QidiBox_1",
+                "i2c_software_scl_pin": "QidiBox_1:AHT_SCL",
+                "i2c_software_sda_pin": "QidiBox_1:AHT_SDA",
+                "i2c_address": "56",
+                "aht10_report_time": "5",
+            },
+        )
+        sensor = factory(sensor_cfg)
+        sensor.setup_minmax(5.0, 100.0)
+        cb_readings: List[Tuple[float, float]] = []
+        sensor.setup_callback(lambda pt, temp: cb_readings.append((pt, temp)))
+
+        self.assertIs(
+            printer.lookup_object("qidi_aht20 QidiBox_1_dryer_air"), sensor
+        )
+        self.assertEqual(sensor.get_report_time_delta(), 5)
+        self.assertEqual(
+            printer.last_i2c.sw_pins,
+            ("QidiBox_1:AHT_SCL", "QidiBox_1:AHT_SDA"),
+        )
+        self.assertEqual(printer.last_i2c.addr, 0x38)
+
+        # klippy:connect while MCU is disconnected -> deferred without I2C error
+        printer.send_event("klippy:connect")
+        self.assertFalse(sensor.init_sent)
+        self.assertEqual(printer.last_i2c.writes, [])
+
+        # 3. Reconnect non-critical MCU with a valid initial 7-byte frame (25.0 C, 50.0 %RH)
+        valid_25c_50rh = _build_aht20_frame(25.0, 50.0)
+        valid_48c_22rh = _build_aht20_frame(48.25, 22.5)
+        corrupt_95c_99rh = _build_aht20_frame(95.0, 99.0, corrupt_crc=True)
+
+        printer.last_i2c.read_queue.extend(
+            [valid_25c_50rh, valid_48c_22rh, corrupt_95c_99rh]
+        )
+        printer.mcu.non_critical_disconnected = False
+        printer.send_event(printer.mcu.get_non_critical_reconnect_event_name())
+
+        # Init sent soft reset [0xBA], init [0xBE, 0x08, 0x00], and initial measure [0xAC, 0x33, 0x00]
+        self.assertTrue(sensor.init_sent)
+        self.assertEqual(printer.last_i2c.writes[0], [0xBA])
+        self.assertEqual(printer.last_i2c.writes[1], [0xBE, 0x08, 0x00])
+        self.assertEqual(printer.last_i2c.writes[2], [0xAC, 0x33, 0x00])
+        self.assertEqual(
+            sensor.get_status(), {"temperature": 25.0, "humidity": 50.0}
+        )
+
+        # Run scheduled sample timer -> consumes valid_48c_22rh
+        printer.reactor.advance_to(printer.reactor.monotonic() + 0.1)
+        st_good = sensor.get_status()
+        self.assertAlmostEqual(st_good["temperature"], 48.25, places=1)
+        self.assertAlmostEqual(st_good["humidity"], 22.5, places=1)
+        self.assertEqual(len(cb_readings), 1)
+        self.assertAlmostEqual(cb_readings[0][1], 48.25, places=1)
+
+        # Next sample at +5s receives corrupted CRC-8 frame -> warning logged & frame discarded!
+        with self.assertLogs(level="WARNING") as log_ctx:
+            printer.reactor.advance_to(printer.reactor.monotonic() + 5.1)
+        self.assertTrue(
+            any("CRC-8 mismatch" in line for line in log_ctx.output)
+        )
+        # Previous valid reading is preserved and callback is NOT poisoned with 95.0 C
+        self.assertEqual(sensor.get_status(), st_good)
+        self.assertEqual(len(cb_readings), 1)
+        self.assertEqual(printer.shutdown_messages, [])
 
 
 if __name__ == "__main__":
