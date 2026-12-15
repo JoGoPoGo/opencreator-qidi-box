@@ -415,6 +415,15 @@ class afcQidiBox(afcUnit):
             self.cmd_AFC_QIDIBOX_DRY_STOP,
             desc=self.cmd_AFC_QIDIBOX_DRY_STOP_help,
         )
+        if hasattr(self.gcode, "register_command") and (
+            "QIDIBOX_MANUAL_EJECT"
+            not in getattr(self.gcode, "ready_gcode_handlers", {})
+        ):
+            self.gcode.register_command(
+                "QIDIBOX_MANUAL_EJECT",
+                self.cmd_QIDIBOX_MANUAL_EJECT,
+                desc=self.cmd_QIDIBOX_MANUAL_EJECT_help,
+            )
         self._dryer_cmds_registered = True
 
     def _iter_unit_lanes(self) -> List[AFCLane]:
@@ -1342,6 +1351,33 @@ class afcQidiBox(afcUnit):
             self.lane_loaded(lane, gcmd=gcmd)
         else:
             self.lane_fault(lane, gcmd=gcmd)
+
+    cmd_QIDIBOX_MANUAL_EJECT_help = (
+        "Mark a Qidi Box lane unloaded after manual filament cut and eject it completely"
+    )
+
+    def cmd_QIDIBOX_MANUAL_EJECT(self, gcmd: AFCGcmd) -> None:
+        """Unload state without heating/extruder move and retract past prep."""
+        lane_name = gcmd.get("LANE", "")
+        lane = self.lanes.get(lane_name)
+        if lane is None:
+            raise gcmd.error(
+                f"Unknown Qidi Box lane '{lane_name}' for QIDIBOX_MANUAL_EJECT."
+            )
+        if not self._is_mcu_online():
+            self.afc.error.AFC_error(
+                f"Cannot eject {lane.name}: Qidi Box MCU '{self.mcu_name}' is disconnected.",
+                pause=False,
+                gcmd=gcmd,
+            )
+            return
+        if lane.tool_loaded:
+            lane.set_tool_unloaded(normal_toolchange=False, gcmd=gcmd)
+            spool = getattr(self.afc, "spool", None)
+            if spool is not None and hasattr(spool, "set_active_spool"):
+                spool.set_active_spool(None)
+        self.eject_lane(lane, gcmd=gcmd)
+        self.afc.save_vars()
 
     def eject_lane(self, lane: AFCLane, gcmd: AFCGcmd) -> None:
         """Unload from toolhead if needed, then retract filament out of the slot."""

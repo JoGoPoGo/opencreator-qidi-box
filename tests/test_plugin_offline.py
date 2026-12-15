@@ -1668,6 +1668,35 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertEqual(stuck_lane.current_led_state, "fault")
         self.assertEqual(stuck_lane.enable_calls[-1], False)
 
+    def test_e2_manual_eject_unloads_without_extruder_and_retracts_past_prep(self) -> None:
+        unit, printer, _ = _make_unit()
+        lane = FakeLane(name="lane1", index=1)
+        lane.dist_hub = 250.0
+        lane.tool_loaded = True
+        lane.loaded_to_hub = True
+        unit.lanes["lane1"] = lane
+
+        def clear_prep_on_second(dist: float, speed_mode: Any, call_num: int) -> None:
+            if call_num >= 2:
+                lane.prep_state = False
+
+        lane.on_move_advanced = clear_prep_on_second
+        gcmd = FakeGCodeCommand(params={"LANE": "lane1"})
+        unit.cmd_QIDIBOX_MANUAL_EJECT(gcmd)
+
+        self.assertFalse(lane.tool_loaded)
+        self.assertFalse(lane.loaded_to_hub)
+        self.assertFalse(lane.prep_state)
+        self.assertEqual(printer.afc.e_moves, [])
+        self.assertEqual(
+            lane.move_advanced_calls,
+            [
+                (-200.0, FakeSpeedMode.LONG),
+                (-10.0, FakeSpeedMode.SHORT),
+                (-50.0, FakeSpeedMode.SHORT),
+            ],
+        )
+
         # Offline system_Test does not raise and marks prep done
         printer.mcu.non_critical_disconnected = True
         offline_lane = FakeLane(name="lane4", index=4)
