@@ -1234,7 +1234,7 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertEqual(unit.long_moves_speed, 80.0)
         self.assertEqual(unit.prep_load_margin, 50.0)
         self.assertEqual(unit.load_search_dist, 200.0)
-        self.assertEqual(unit.fast_move_chunk, 100.0)
+        self.assertEqual(unit.fast_move_chunk, 0.0)
         self.assertEqual(unit.dryer_heater_name, "QidiBox_1_dryer")
         self.assertEqual(unit.dryer_max_temp, 65.0)
         self.assertEqual(unit.dryer_pid_profile, "calibrated")
@@ -1329,12 +1329,11 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         ok = unit.unit_load_lane(lane, extruder, load_to_gears=False, gcmd="test")
 
         self.assertTrue(ok)
-        # Stage 1: 2 fast LONG chunks over dist_hub, then 3 short fine moves
+        # Stage 1: single fast LONG move over dist_hub - margin, then 3 short fine moves
         self.assertEqual(
             lane.move_advanced_calls,
             [
-                (100.0, FakeSpeedMode.LONG),
-                (100.0, FakeSpeedMode.LONG),
+                (200.0, FakeSpeedMode.LONG),
                 (10.0, FakeSpeedMode.SHORT),
                 (10.0, FakeSpeedMode.SHORT),
                 (10.0, FakeSpeedMode.SHORT),
@@ -1416,7 +1415,7 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
 
         longs = [d for d, m in lane.move_advanced_calls if m == FakeSpeedMode.LONG]
         shorts = [d for d, m in lane.move_advanced_calls if m == FakeSpeedMode.SHORT]
-        self.assertEqual(longs, [100.0] * 11)
+        self.assertEqual(longs, [1100.0])
         self.assertEqual(shorts, [10.0, 10.0])
         self.assertTrue(lane.raw_load_state)
         # Motor released afterwards, no error reported
@@ -1442,7 +1441,7 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
 
         self.assertEqual(
             [m for _, m in lane.move_advanced_calls],
-            [FakeSpeedMode.LONG] * 3 + [FakeSpeedMode.SHORT] * 3,
+            [FakeSpeedMode.LONG] + [FakeSpeedMode.SHORT] * 3,
         )
         self.assertEqual(len(printer.afc.error.afc_errors), 1)
         msg, pause = printer.afc.error.afc_errors[0]
@@ -1459,7 +1458,9 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertEqual(parked.move_advanced_calls, [])
 
     def test_d6_fast_chunk_capped_and_stops_when_prep_lost(self) -> None:
-        unit, printer, _ = _make_unit(overrides={"sensor_to_gears_catch": "60"})
+        unit, printer, _ = _make_unit(
+            overrides={"fast_move_chunk": "100", "sensor_to_gears_catch": "60"}
+        )
         lane = FakeLane(name="lane1", index=1)
         lane.dist_hub = 400.0
 
@@ -1609,8 +1610,8 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         self.assertEqual(
             lane.move_advanced_calls,
             [
-                (-100.0, FakeSpeedMode.LONG),
-                (-100.0, FakeSpeedMode.LONG),
+                (-200.0, FakeSpeedMode.LONG),
+                (-10.0, FakeSpeedMode.SHORT),
                 (-50.0, FakeSpeedMode.SHORT),
             ],
         )
@@ -1628,7 +1629,7 @@ class TestQidiBoxPluginWP2(unittest.TestCase):
         long_lane.on_move_advanced = clear_prep_late
         unit.eject_lane(long_lane, gcmd="test")
         longs = [d for d, m in long_lane.move_advanced_calls if m == FakeSpeedMode.LONG]
-        self.assertEqual(longs, [-100.0] * 12)
+        self.assertEqual(longs, [-1200.0])
         self.assertFalse(long_lane.prep_state)
         self.assertEqual(long_lane.move_advanced_calls[-1], (-50.0, FakeSpeedMode.SHORT))
         self.assertEqual(long_lane.current_led_state, "not_ready")

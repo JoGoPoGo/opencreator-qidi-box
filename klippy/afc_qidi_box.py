@@ -150,8 +150,9 @@ class afcQidiBox(afcUnit):
             "eject_extra_dist", 50.0, minval=0.0
         )
         # Fast PTFE feed between Box prep sensor and C5 load sensor (lane.dist_hub):
-        # - fast phase: SpeedMode.LONG chunks over `dist_hub - prep_load_margin`
-        # - fine phase: SpeedMode.SHORT steps for at most `load_search_dist` mm
+        # - fast phase: single SpeedMode.LONG move over `dist_hub - prep_load_margin`
+        #   (or chunked if `fast_move_chunk > 0`)
+        # - fine phase: SpeedMode.SHORT pulses for at most `load_search_dist` mm
         self.prep_load_margin: float = config.getfloat(
             "prep_load_margin", 50.0, minval=0.0
         )
@@ -159,7 +160,7 @@ class afcQidiBox(afcUnit):
             "load_search_dist", 200.0, above=0.0
         )
         self.fast_move_chunk: float = config.getfloat(
-            "fast_move_chunk", 100.0, above=0.0
+            "fast_move_chunk", 0.0, minval=0.0
         )
 
         # Dryer and spool-rotation parameters (parsed now so Kalico ConfigWrapper
@@ -907,12 +908,10 @@ class afcQidiBox(afcUnit):
     # PTFE feed helpers (Box prep sensor <-> Creator 5 load sensor)
     # ------------------------------------------------------------------
 
-    def _fast_chunk_len(self) -> float:
-        """Chunk length for fast moves; the load sensor is polled between chunks.
-
-        Capped at `sensor_to_gears_catch` so a possible overshoot past the C5
-        load sensor is always absorbed by the synced gear-catch stage of `load`.
-        """
+    def _fast_chunk_len(self, total: float) -> float:
+        """Step size for the fast phase (`0` means one continuous move over `total`)."""
+        if self.fast_move_chunk <= 0.0:
+            return max(total, 1.0)
         chunk = self.fast_move_chunk
         if self.sensor_to_gears_catch > 0.0:
             chunk = min(chunk, self.sensor_to_gears_catch)
@@ -947,7 +946,7 @@ class afcQidiBox(afcUnit):
         """
         dist_hub = max(0.0, float(getattr(lane, "dist_hub", 0.0) or 0.0))
         fast_total = max(0.0, dist_hub - self.prep_load_margin)
-        chunk = self._fast_chunk_len()
+        chunk = self._fast_chunk_len(fast_total)
         moved = 0.0
 
         # Phase 1: fast, smooth feed through the PTFE tube
@@ -1359,7 +1358,7 @@ class afcQidiBox(afcUnit):
             # then short retracts until the prep sensor clears.
             dist_hub = max(0.0, float(getattr(lane, "dist_hub", 0.0) or 0.0))
             fast_total = max(0.0, dist_hub - self.prep_load_margin)
-            chunk = self._fast_chunk_len()
+            chunk = self._fast_chunk_len(fast_total)
             moved = 0.0
             while (
                 moved < fast_total - 1e-6
